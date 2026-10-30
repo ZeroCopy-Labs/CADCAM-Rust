@@ -10,14 +10,14 @@ use bevy_egui::egui;
 use bevy::prelude::*;
 use std::time::Instant;
 
-struct Segment {
-    a: [f64; 3],
-    b: [f64; 3],
+pub(crate) struct Segment {
+    pub a: [f64; 3],
+    pub b: [f64; 3],
     movement: usize,
-    cutting: bool,
+    pub cutting: bool,
     fly: bool,
-    angles: [f64; 2],
-    order: Option<u32>,
+    pub angles: [f64; 2],
+    pub order: Option<u32>,
 }
 
 pub struct TrajectoryView {
@@ -31,7 +31,6 @@ pub struct TrajectoryView {
     pan: egui::Vec2,
     version: Option<Inputs>,
     segments: Vec<Segment>,
-    overlay: bool,
     played_only: bool,
     playing: bool,
     rate: f64,
@@ -52,7 +51,6 @@ impl Default for TrajectoryView {
             pan: egui::Vec2::ZERO,
             version: None,
             segments: Vec::new(),
-            overlay: true,
             played_only: false,
             playing: false,
             rate: 120.0,
@@ -63,7 +61,11 @@ impl Default for TrajectoryView {
 }
 
 impl TrajectoryView {
-    fn prepare(&mut self, trajectory: Option<&MachineTrajectory>, version: Option<Inputs>) {
+    pub(crate) fn prepare(
+        &mut self,
+        trajectory: Option<&MachineTrajectory>,
+        version: Option<Inputs>,
+    ) {
         let Some(t) =
             trajectory.filter(|t| version.is_some() && t.error.is_none() && !t.moves.is_empty())
         else {
@@ -83,6 +85,10 @@ impl TrajectoryView {
         }
     }
 
+    pub(crate) fn segments(&self) -> &[Segment] {
+        &self.segments
+    }
+
     /// Returns a request to rebuild the current trajectory.
     pub fn controls(
         &mut self,
@@ -93,9 +99,6 @@ impl TrajectoryView {
         self.prepare(trajectory, version);
         let mut rebuild = false;
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut self.overlay, "显示刀路");
-            ui.checkbox(&mut self.show_cutting, "切削");
-            ui.checkbox(&mut self.show_rapid, "空移/关光连接");
             ui.checkbox(&mut self.only_unit, "仅当前单元");
             ui.checkbox(&mut self.played_only, "仅已播放");
             rebuild = ui.button("重算刀路").clicked();
@@ -167,9 +170,10 @@ impl TrajectoryView {
         trajectory: Option<&MachineTrajectory>,
         version: Option<Inputs>,
         center: Option<[f64; 2]>,
+        display: &crate::cam_workspace::DisplaySettings,
     ) {
         self.prepare(trajectory, version);
-        let Some(t) = trajectory.filter(|_| self.overlay && self.version.is_some()) else {
+        let Some(t) = trajectory.filter(|_| self.version.is_some()) else {
             return;
         };
         let order = t
@@ -178,8 +182,10 @@ impl TrajectoryView {
             .find(|r| self.index >= r.start && self.index < r.end)
             .map(|r| r.order);
         for s in &self.segments {
-            if (s.cutting && !self.show_cutting)
-                || (!s.cutting && !self.show_rapid)
+            if !display.paths
+                || (s.cutting && !display.cutting)
+                || (s.fly && !display.fly)
+                || (!s.cutting && !s.fly && !display.rapid)
                 || self.only_unit && s.order != order
                 || self.played_only && s.movement > self.index
             {
@@ -202,10 +208,34 @@ impl TrajectoryView {
         }
         let pose = t.moves[self.index].pose;
         let p = frame.point(workpiece(xyz(pose), pose.a, center));
-        if p.is_finite() {
+        if display.toolhead && p.is_finite() {
             for direction in [Vec3::X, Vec3::Y, Vec3::Z] {
                 let d = direction * (frame.pixel_size as f32 * 5.0);
                 gizmos.line(p - d, p + d, Color::srgb(1.0, 0.15, 0.15));
+            }
+        }
+        if display.safe_height {
+            let mut min = [f64::INFINITY; 2];
+            let mut max = [f64::NEG_INFINITY; 2];
+            for m in &t.moves {
+                for (i, value) in [m.pose.x, m.pose.y].into_iter().enumerate() {
+                    min[i] = min[i].min(value);
+                    max[i] = max[i].max(value);
+                }
+            }
+            let points = [
+                [min[0], min[1], t.safe_z],
+                [max[0], min[1], t.safe_z],
+                [max[0], max[1], t.safe_z],
+                [min[0], max[1], t.safe_z],
+                [min[0], min[1], t.safe_z],
+            ];
+            for pair in points.windows(2) {
+                let a = frame.point(workpiece(pair[0], pose.a, center));
+                let b = frame.point(workpiece(pair[1], pose.a, center));
+                if a.is_finite() && b.is_finite() {
+                    gizmos.line(a, b, Color::srgb(0.4, 0.55, 0.55));
+                }
             }
         }
     }
@@ -342,7 +372,7 @@ fn movement_label(kind: MachineMoveKind) -> &'static str {
     }
 }
 
-fn workpiece(p: [f64; 3], angle: f64, center: Option<[f64; 2]>) -> [f64; 3] {
+pub(crate) fn workpiece(p: [f64; 3], angle: f64, center: Option<[f64; 2]>) -> [f64; 3] {
     let Some([cy, cz]) = center else {
         return p;
     };

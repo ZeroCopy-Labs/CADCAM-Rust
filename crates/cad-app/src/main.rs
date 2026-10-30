@@ -51,6 +51,7 @@ mod cam_trajectory;
 mod cam_transfer;
 mod cam_view;
 mod cam_wall;
+mod cam_workspace;
 mod display;
 mod gcode;
 
@@ -107,6 +108,7 @@ struct ViewerState {
     manual_pair: [Option<cam::UnitId>; 2],
     trajectory: Option<cam_trajectory::MachineTrajectory>,
     trajectory_view: cam_view::TrajectoryView,
+    cam_workspace: cam_workspace::Workspace,
     gcode_profile: gcode::GCodeProfile,
     gcode_settings_message: String,
     gcode_settings_error: bool,
@@ -298,6 +300,10 @@ fn main() {
         command_open: true,
         ..Default::default()
     };
+    match cam_workspace::DisplaySettings::load() {
+        Ok(display) => state.cam_workspace.display = display,
+        Err(error) => push_message(&mut state, error),
+    }
     push_message(&mut state, "使用“文件 → 打开文件”选择 DXF/DWG 图纸");
     push_message(
         &mut state,
@@ -427,6 +433,7 @@ fn cad_command_input_suspended(state: &ViewerState) -> bool {
         || state.performance.open
         || state.trajectory_view.open
         || state.cad_workspace.drafting_menu_open
+        || state.cam_workspace.menu_open
 }
 
 fn cad_command_submission(state: &ViewerState, raw: &str) -> String {
@@ -993,6 +1000,9 @@ fn draw_scene(
     camera: Single<(&Camera, &GlobalTransform), With<MainCamera>>,
 ) {
     let drawing_started = std::time::Instant::now();
+    if space.mode == SpaceMode::Cam {
+        cam_workspace::prepare(&mut state);
+    }
     let text_ids: BTreeSet<_> = state
         .display
         .entities
@@ -1004,7 +1014,7 @@ fn draw_scene(
         .then(|| state.cad_command.preview())
         .flatten();
     for path in &state.display.paths {
-        if !path.visible {
+        if !path.visible || space.mode == SpaceMode::Cam && !state.cam_workspace.display.original {
             continue;
         }
         let unit = state.cam.unit_for_entity(path.entity_id);
@@ -1014,8 +1024,10 @@ fn draw_scene(
                 .map(|unit_id| selection.cam_selected.contains(&unit_id))
                 .unwrap_or(false),
         };
-        let is_hovered = space.mode == SpaceMode::Cad
-            && selection.hovered_grip().map(|grip| grip.id.0).or(selection.hovered()) == Some(path.entity_id);
+        let is_hovered = match space.mode {
+            SpaceMode::Cad => selection.hovered_grip().map(|grip| grip.id.0).or(selection.hovered()) == Some(path.entity_id),
+            SpaceMode::Cam => unit.is_some() && unit == selection.hovered().and_then(|id| state.cam.unit_for_entity(id)),
+        };
         let pending_delete = state
             .cad_command
             .removed_preview_ids()
@@ -1136,6 +1148,10 @@ fn draw_scene(
             trajectory_view,
             trajectory,
             view,
+            cam_workspace,
+            cam,
+            analysis,
+            machining,
             ..
         } = &mut *state;
         trajectory_view.draw_overlay(
@@ -1144,7 +1160,23 @@ fn draw_scene(
             trajectory.as_ref(),
             current,
             center,
+            &cam_workspace.display,
         );
+        cam_workspace.draw_units(
+            &mut gizmos,
+            &mut selected_gizmos,
+            *view,
+            cam,
+            &selection.cam_selected,
+            selection.hovered().and_then(|id| cam.unit_for_entity(id)),
+        );
+        if current.is_some() {
+            cam_workspace.draw_section_aids(&mut gizmos, *view, analysis, machining);
+        }
+    }
+    if space.mode == SpaceMode::Cam && !state.cam_workspace.display.axes {
+        state.performance.record("绘制 CPU 提交", drawing_started);
+        return;
     }
     let axis = extent * 0.6;
     let z_axis = axis * 0.5;
@@ -1207,6 +1239,12 @@ fn selection_input(
     selection.cam_selected.retain(|id| valid_units.contains(id));
 
     if space.mode == SpaceMode::Cam && !state.derived.sources_current() {
+        selection.hover_hits.clear();
+        selection.hover_cursor = None;
+        selection.hover_index = 0;
+        selection.drag_start = None;
+        selection.drag_current = None;
+        selection.reorder_clicks = None;
         return Ok(());
     }
     let Some(cursor) = window.cursor_position() else {
@@ -1224,6 +1262,7 @@ fn selection_input(
     };
     let context = contexts.ctx_mut()?;
     let ui_active = ui_state.pointer_over_ui
+        || state.cam_workspace.menu_open
         || context.egui_wants_pointer_input()
         || context.egui_is_using_pointer();
     if ui_active {
@@ -1307,7 +1346,11 @@ fn selection_input(
             }
         }
     }
-    let nearby = pick_entities(&mut state, camera, camera_transform, cursor);
+    let nearby = if space.mode == SpaceMode::Cam {
+        pick_cam_entities(&mut state, camera, camera_transform, cursor)
+    } else {
+        pick_entities(&mut state, camera, camera_transform, cursor)
+    };
     if space.mode == SpaceMode::Cad && state.cad_command.picking_curve() {
         let hits: Vec<_> = nearby
             .into_iter()
@@ -1414,11 +1457,11 @@ fn selection_input(
         selection.drag_current = None;
         return Ok(());
     }
-    if space.mode == SpaceMode::Cad {
+    {
         let hits: Vec<_> = nearby
             .into_iter()
             .filter(|id| {
-                state
+                space.mode == SpaceMode::Cam || state
                     .display
                     .entities
                     .iter()
@@ -1440,8 +1483,6 @@ fn selection_input(
         } else {
             selection.hover_index %= selection.hover_hits.len();
         }
-    } else {
-        selection.hover_hits.clear();
     }
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     if !ctrl {
@@ -1450,8 +1491,7 @@ fn selection_input(
 
     if mouse.just_pressed(MouseButton::Left) {
         if space.mode == SpaceMode::Cam && ctrl {
-            if let Some(unit_id) = pick_entity(&mut state, camera, camera_transform, cursor)
-                .and_then(|entity_id| state.cam.unit_for_entity(entity_id))
+            if let Some(unit_id) = selection.hovered().and_then(|entity_id| state.cam.unit_for_entity(entity_id))
             {
                 let mut reorder = selection.reorder_clicks.take();
                 if reorder.is_none() && selection.cam_selected.contains(&unit_id) {
@@ -1501,8 +1541,7 @@ fn selection_input(
                     selection.clear_grips();
                 }
                 SpaceMode::Cam => {
-                    let hit = pick_entity(&mut state, camera, camera_transform, cursor)
-                        .and_then(|entity_id| state.cam.unit_for_entity(entity_id));
+                    let hit = selection.hovered().and_then(|entity_id| state.cam.unit_for_entity(entity_id));
                     if shift {
                         if let Some(id) = hit {
                             selection.cam_selected.insert(id);
@@ -1709,15 +1748,27 @@ fn pick_entities(
     state.performance.segments = state.picking.len();
     hits
 }
-fn pick_entity(
+fn pick_cam_entities(
     state: &mut ViewerState,
     camera: &Camera,
     transform: &GlobalTransform,
     cursor: Vec2,
-) -> Option<u32> {
-    pick_entities(state, camera, transform, cursor)
-        .into_iter()
-        .next()
+) -> Vec<u32> {
+    cam_workspace::update_picking(state, camera, transform);
+    let (hits, _) = state
+        .cam_workspace
+        .picking
+        .hits(state.view, transform, cursor);
+    let mut units = BTreeSet::new();
+    hits.into_iter()
+        .filter_map(|id| {
+            let unit = state.cam.unit_for_entity(id)?;
+            if !units.insert(unit) {
+                return None;
+            }
+            state.cam.unit(unit)?.members.first().copied()
+        })
+        .collect()
 }
 fn box_select(
     state: &mut ViewerState,
@@ -1736,8 +1787,8 @@ fn box_select_units(
     start: Vec2,
     end: Vec2,
 ) -> BTreeSet<cam::UnitId> {
-    update_picking(state, camera, transform);
-    state.picking.box_units(&state.cam, start, end)
+    cam_workspace::update_picking(state, camera, transform);
+    state.cam_workspace.picking.box_units(&state.cam, start, end)
 }
 
 fn consecutive_plan_block(
@@ -2513,185 +2564,6 @@ fn color32(rgb: [f32; 3]) -> egui::Color32 {
     )
 }
 
-fn draw_machining_order_labels(
-    context: &egui::Context,
-    state: &ViewerState,
-    camera: &Camera,
-    camera_transform: &GlobalTransform,
-    blocked: &[egui::Rect],
-) {
-    if state.analysis.plan.groups.is_empty() {
-        return;
-    }
-    let painter = context.layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
-        egui::Id::new("machining_order_labels"),
-    ));
-    let viewport = context.viewport_rect();
-    let blue = egui::Color32::from_rgb(64, 146, 255);
-    let orange = egui::Color32::from_rgb(255, 170, 64);
-
-    for group in &state.analysis.plan.groups {
-        for unit in &group.units {
-            // Draw the entry arrow independently of the unit-center label, so
-            // a section whose center is off-screen or under a panel still gets
-            // its start marker when the start itself is visible.
-            if let Some(path) = cam_analysis::oriented_unit_path_from(
-                &state.machining,
-                &state.cam,
-                unit.unit_id,
-                unit.direction,
-                Some(unit.start_point),
-            ) {
-                if let Some(start_point) = path.first() {
-                    if let Ok(start_screen) =
-                        camera.world_to_viewport(camera_transform, state.view.point(*start_point))
-                    {
-                        let start = egui::pos2(start_screen.x, start_screen.y);
-                        let mut direction = None;
-                        for point in path.iter().skip(1) {
-                            if let Ok(next_screen) =
-                                camera.world_to_viewport(camera_transform, state.view.point(*point))
-                            {
-                                let delta = egui::vec2(
-                                    next_screen.x - start_screen.x,
-                                    next_screen.y - start_screen.y,
-                                );
-                                if delta.length() > 2.0 {
-                                    direction = Some(delta.normalized());
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some(direction) = direction {
-                            let tip = start + direction * 18.0;
-                            let free = viewport.contains(start)
-                                && viewport.contains(tip)
-                                && !blocked.iter().any(|rect| rect.expand(4.0).contains(start));
-                            if free {
-                                let stroke = egui::Stroke::new(2.0, orange);
-                                let perpendicular = egui::vec2(-direction.y, direction.x);
-                                painter.circle_filled(start, 3.0, orange);
-                                painter.line_segment([start, tip], stroke);
-                                painter.line_segment(
-                                    [tip, tip - direction * 7.0 + perpendicular * 4.5],
-                                    stroke,
-                                );
-                                painter.line_segment(
-                                    [tip, tip - direction * 7.0 - perpendicular * 4.5],
-                                    stroke,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-
-            let Some(center) = unit_center(&state.machining, &state.cam, unit.unit_id) else {
-                continue;
-            };
-            let world = state.view.point(center);
-            let Ok(screen) = camera.world_to_viewport(camera_transform, world) else {
-                continue;
-            };
-            let position = egui::pos2(screen.x, screen.y);
-            if !viewport.contains(position)
-                || blocked
-                    .iter()
-                    .any(|rect| rect.expand(4.0).contains(position))
-            {
-                continue;
-            }
-
-            if !unit.machining_cut {
-                painter.circle_filled(position, 2.5, blue);
-            }
-            let galley = painter.layout_no_wrap(
-                unit.order.to_string(),
-                egui::FontId::monospace(12.0),
-                egui::Color32::WHITE,
-            );
-            let anchor = egui::pos2(position.x + 7.0, position.y - galley.size().y * 0.5);
-            let background = egui::Rect::from_min_size(
-                anchor - egui::vec2(3.0, 2.0),
-                galley.size() + egui::vec2(6.0, 4.0),
-            );
-            if blocked
-                .iter()
-                .any(|rect| rect.expand(4.0).contains(background.center()))
-            {
-                continue;
-            }
-            painter.rect_filled(
-                background,
-                3.0,
-                egui::Color32::from_rgba_unmultiplied(8, 12, 18, 210),
-            );
-            painter.galley(anchor, galley, egui::Color32::WHITE);
-        }
-    }
-}
-
-fn draw_machining_section_labels(
-    context: &egui::Context,
-    state: &ViewerState,
-    camera: &Camera,
-    camera_transform: &GlobalTransform,
-    blocked: &[egui::Rect],
-) {
-    if state.analysis.machining_sections.is_empty() {
-        return;
-    }
-    let painter = context.layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
-        egui::Id::new("machining_section_labels"),
-    ));
-    let viewport = context.viewport_rect();
-
-    for (index, section) in state.analysis.machining_sections.iter().enumerate() {
-        let Some(center) = unit_center(&state.machining, &state.cam, section.unit_id) else {
-            continue;
-        };
-        let world = state.view.point(center);
-        let Ok(screen) = camera.world_to_viewport(camera_transform, world) else {
-            continue;
-        };
-        let position = egui::pos2(screen.x, screen.y);
-        if !viewport.contains(position)
-            || blocked
-                .iter()
-                .any(|rect| rect.expand(4.0).contains(position))
-        {
-            continue;
-        }
-
-        painter.circle_filled(position, 3.0, egui::Color32::from_rgb(255, 214, 80));
-        let text = format!("#{}", index + 1);
-        let galley =
-            painter.layout_no_wrap(text, egui::FontId::monospace(14.0), egui::Color32::WHITE);
-        let anchor = egui::pos2(
-            position.x - 7.0 - galley.size().x,
-            position.y - galley.size().y * 0.5,
-        );
-        let background = egui::Rect::from_min_size(
-            anchor - egui::vec2(3.0, 2.0),
-            galley.size() + egui::vec2(6.0, 4.0),
-        );
-        if blocked
-            .iter()
-            .any(|rect| rect.expand(4.0).contains(background.center()))
-        {
-            continue;
-        }
-        painter.rect_filled(
-            background,
-            3.0,
-            egui::Color32::from_rgba_unmultiplied(8, 12, 18, 210),
-        );
-        painter.galley(anchor, galley, egui::Color32::WHITE);
-    }
-}
-
 fn unit_center(
     display: &display::DisplayData,
     cam: &cam::CamModel,
@@ -2737,6 +2609,7 @@ fn drawing_ui(
     let (view_camera, view_transform) = view_camera.into_inner();
     let context = contexts.ctx_mut()?;
     let drafting_menu_was_open = state.cad_workspace.drafting_menu_open;
+    let cam_display_menu_was_open = state.cam_workspace.menu_open;
     let pointer_was_over_ui = ui_state.pointer_over_ui;
     install_cjk_font(context, &mut fonts_loaded);
     context.set_visuals(egui::Visuals::dark());
@@ -2868,6 +2741,19 @@ fn drawing_ui(
                 {
                     selection.cycle(reverse);
                 }
+            }
+        });
+    }
+    if space.mode == SpaceMode::Cam
+        && !cad_command_input_suspended(&state)
+        && !context.egui_wants_keyboard_input()
+        && !selection.hover_hits.is_empty()
+    {
+        context.input_mut(|input| {
+            if input.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab) {
+                selection.cycle(true);
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::Tab) {
+                selection.cycle(false);
             }
         });
     }
@@ -3351,6 +3237,14 @@ fn drawing_ui(
                 state.cad_command.cancel();
                 state.dynamic_input.reset_fields();
                 state.command_input.clear();
+            }
+            if space.mode == SpaceMode::Cam {
+                let workspace = &mut state.cam_workspace;
+                if let Err(error) = workspace.display.menu(ui, &mut workspace.menu_open) {
+                    push_message(&mut state, error);
+                }
+            } else {
+                state.cam_workspace.menu_open = false;
             }
             ui.separator();
             ui.add(egui::Label::new(&current_name).truncate());
@@ -4390,19 +4284,10 @@ fn drawing_ui(
 
     if space.mode == SpaceMode::Cam && !state.gcode_settings_open && state.derived.sources_current()
     {
-        draw_machining_order_labels(
-            context,
-            &state,
-            view_camera,
-            view_transform,
-            &[menu_rect, feature_rect, command_rect, progress_rect],
-        );
-        draw_machining_section_labels(
-            context,
-            &state,
-            view_camera,
-            view_transform,
-            &[menu_rect, feature_rect, command_rect, progress_rect],
+        cam_workspace::prepare(&mut state);
+        state.cam_workspace.draw_labels(
+            context, state.view, view_camera, view_transform,
+            canvas_rect, &state.analysis, &state.cam, &state.machining,
         );
     }
 
@@ -4616,6 +4501,8 @@ fn drawing_ui(
     ui_state.pointer_over_ui = state.gcode_settings_open
         || state.file_ui.report_open
         || drafting_menu_was_open
+        || cam_display_menu_was_open
+        || state.cam_workspace.menu_open
         || state.cad_workspace.drafting_menu_open
         || state.cad_workspace.context.is_some()
         || over_panels
