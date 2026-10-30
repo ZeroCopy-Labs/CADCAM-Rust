@@ -452,7 +452,6 @@ fn cad_command_input_suspended(state: &ViewerState) -> bool {
     state.gcode_settings_open
         || state.file_ui.report_open
         || state.performance.open
-        || state.trajectory_view.open
         || state.cad_workspace.drafting_menu_open
         || state.cam_workspace.menu_open
         || state.cam_parameters.blocking()
@@ -879,15 +878,45 @@ fn fit_camera(
 fn update_camera(
     mut state: ResMut<ViewerState>,
     rig: Res<CameraRig>,
+    space: Res<SpaceState>,
     camera: Single<(&mut Transform, &mut Projection), With<MainCamera>>,
+    ui: Res<UiState>,
 ) {
     state.view.origin = rig.target;
     state.view.pixel_size = rig.ortho_scale as f64;
-    let eye = rig.direction() * rig.distance;
+    if space.mode == SpaceMode::Cam {
+        cam_workspace::prepare(&mut state);
+    }
+    let direction = rig.direction();
+    let source_bounds = state
+        .display
+        .bounds
+        .map(|b| ([b.min_x, b.min_y, b.min_z], [b.max_x, b.max_y, b.max_z]));
+    let cam_bounds = (space.mode == SpaceMode::Cam)
+        .then_some(state.cam_workspace.scene_bounds)
+        .flatten();
+    let (mut nearest, mut farthest) = (0.0_f32, 0.0_f32);
+    for (min, max) in [source_bounds, cam_bounds].into_iter().flatten() {
+        for x in [min[0], max[0]] {
+            for y in [min[1], max[1]] {
+                for z in [min[2], max[2]] {
+                    let depth = state.view.point([x, y, z]).dot(direction);
+                    nearest = nearest.max(depth);
+                    farthest = farthest.min(depth);
+                }
+            }
+        }
+    }
+    // Focusing a small unit must not put the rest of the tube behind the near plane.
+    let viewport_span = ui.canvas_rect.map_or(800.0, |r| r.size().length());
+    let padding = (rig.ortho_scale * viewport_span.max(64.0)).max(10.0);
+    let distance = rig.distance.max(nearest + padding);
+    let eye = direction * distance;
     let (mut transform, mut projection) = camera.into_inner();
     *transform = Transform::from_translation(eye).looking_at(Vec3::ZERO, Vec3::Y);
     if let Projection::Orthographic(orthographic) = &mut *projection {
         orthographic.scale = rig.ortho_scale;
+        orthographic.far = (distance - farthest + padding).max(orthographic.near + 1.0);
     }
 }
 
@@ -3350,10 +3379,6 @@ fn drawing_ui(
                     state.performance.open = true;
                     ui.close();
                 }
-                if ui.button("机床轨迹查看…").clicked() {
-                    open_trajectory_view(&mut state, &selection.cam_selected);
-                    ui.close();
-                }
                 if ui.button("适应视图").clicked() {
                     fit_clicked = true;
                     ui.close();
@@ -3492,7 +3517,6 @@ fn drawing_ui(
         let enabled = !state.gcode_settings_open
             && !state.file_ui.report_open
             && !state.performance.open
-            && !state.trajectory_view.open
             && state.cad_workspace.context.is_none();
         Some(
             egui::Panel::bottom("cad_drafting_status")
@@ -3543,7 +3567,7 @@ fn drawing_ui(
             && !state.cam_workspace.ui.settings_open;
         let rect = egui::Panel::bottom("cam_trajectory_bar")
             .resizable(false)
-            .default_size(120.0)
+            .default_size(88.0)
             .show(&mut root, |ui| {
                 let ViewerState {
                     trajectory_view,
@@ -3821,9 +3845,6 @@ fn drawing_ui(
                     },
                 );
             });
-        if space.mode == SpaceMode::Cam && ui.button("查看切削与空移轨迹").clicked() {
-            open_trajectory_view(&mut state, &selection.cam_selected);
-        }
         ui.separator();
 
         match space.mode {
@@ -4258,43 +4279,10 @@ fn drawing_ui(
     if state.gcode_settings_open {
         gcode_settings_ui(context, &mut state);
     }
-    if !state.gcode_settings_open && !state.file_ui.report_open {
-        let current = state
-            .derived
-            .trajectory_current()
-            .then_some(state.derived.inputs);
-        let allow_locate = !state.cad_command.is_active();
-        let ViewerState {
-            trajectory_view,
-            trajectory,
-            program,
-            cam_workspace,
-            analysis,
-            ..
-        } = &mut *state;
-        if let Some(unit_id) = trajectory_view.ui(
-            context,
-            trajectory.as_ref(),
-            program.as_deref(),
-            current,
-            &cam_workspace.display,
-            analysis,
-            allow_locate,
-        ) {
-            if let Some(unit) = state.cam.unit(unit_id) {
-                let ids = unit.members.iter().copied().collect();
-                selection.cam_selected = [unit_id].into_iter().collect();
-                switch_space(&mut space, &mut selection, &state.cam, SpaceMode::Cad);
-                selection.selected = ids;
-                focus_entities(context, &state, &mut camera, &selection.selected);
-            }
-        }
-    }
     if space.mode == SpaceMode::Cam
         && !state.gcode_settings_open
         && !state.file_ui.report_open
         && !state.performance.open
-        && !state.trajectory_view.open
     {
         if let Some(command) = cam_parameters::ui(
             &mut state, &mut selection, context, canvas_rect, view_camera, view_transform,
@@ -4324,7 +4312,6 @@ fn drawing_ui(
         && !state.gcode_settings_open
         && !state.file_ui.report_open
         && !state.performance.open
-        && !state.trajectory_view.open
         && !state.cad_workspace.drafting_menu_open
     {
         let can_undo = state.drawing.as_ref().is_some_and(|d| d.can_undo());
@@ -4361,7 +4348,6 @@ fn drawing_ui(
         && !state.gcode_settings_open
         && !state.file_ui.report_open
         && !state.performance.open
-        && !state.trajectory_view.open
         && !state.cad_workspace.drafting_menu_open
         && state.cad_workspace.context.is_none()
     {
@@ -6140,32 +6126,6 @@ fn refresh_edited_drawing(
         state.derived.properties_ready();
     }
     rebuild_state_trajectory(state);
-}
-
-fn open_trajectory_view(state: &mut ViewerState, selected: &BTreeSet<cam::UnitId>) {
-    if !cad_jobs::ensure(state, cad_jobs::Follow::View(selected.clone())) {
-        state.trajectory_view.open = true;
-        return;
-    }
-    cam_workspace::prepare(state);
-    if selected.is_empty() || state.trajectory_view.current_unit().is_some_and(|id| selected.contains(&id)) {
-        state.trajectory_view.open = true;
-        return;
-    }
-    if let Some(order) = state
-        .analysis
-        .plan
-        .groups
-        .iter()
-        .flat_map(|g| &g.units)
-        .find(|u| selected.contains(&u.unit_id))
-        .map(|u| u.order)
-    {
-        state
-            .trajectory_view
-            .focus_order(order, state.program.as_deref());
-    }
-    state.trajectory_view.open = true;
 }
 
 fn queue_copy(state: &mut ViewerState, ids: &BTreeSet<u32>) {

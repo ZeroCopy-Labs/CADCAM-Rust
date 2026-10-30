@@ -90,7 +90,6 @@ pub struct Program {
     pub ranges: Vec<TrajectoryUnitRange>,
     /// Final physical movement line for each semantic motion (including expanded arcs).
     pub movement_lines: Vec<Option<usize>>,
-    pub uninterpreted_count: usize,
 }
 
 impl Program {
@@ -157,9 +156,6 @@ impl Builder {
             motion,
             position: self.last_step,
         });
-        if kind == LineKind::Uninterpreted {
-            self.program.uninterpreted_count += 1;
-        }
     }
 
     fn custom_line(&mut self, text: &str) {

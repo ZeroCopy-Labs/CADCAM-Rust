@@ -42,7 +42,6 @@ pub enum Follow {
     Export,
     QuickExport,
     Validate,
-    View(BTreeSet<cam::UnitId>),
 }
 pub enum AfterSave {
     Open(Box<Prepared>),
@@ -644,9 +643,6 @@ pub fn poll(mut state: ResMut<ViewerState>) {
                                         }
                                         _ => {}
                                     }
-                                }
-                                Follow::View(selected) => {
-                                    crate::open_trajectory_view(state, &selected)
                                 }
                             }
                         }

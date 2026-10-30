@@ -47,38 +47,9 @@ pub fn ui(ui: &mut egui::Ui, state: &mut ViewerState, commands: &mut Vec<Command
     let active = state.trajectory_view.code_line();
     let mut locate = false;
     ui.horizontal(|ui| {
-        ui.label(format!("{} 行", program.lines.len()))
-            .on_hover_text(format!(
-                "{} 行含自定义运动或模态，姿态未解释",
-                program.uninterpreted_count
-            ));
         ui.checkbox(&mut view.follow, "跟随定位");
         locate = ui.small_button("当前行").clicked();
     });
-    ui.small("最终导出文本 · 导出时校验 · 列表可横向滚动");
-    if let Some(index) = active {
-        let line = &program.lines[index];
-        ui.label(format!(
-            "第 {} 行 · {}",
-            index + 1,
-            line.origin.block.label()
-        ))
-        .on_hover_text(line.kind.label());
-        if let Some(range) = line.origin.range.map(|i| program.ranges[i]) {
-            ui.small(format!(
-                "编号 {} · {} · {}",
-                range.order,
-                range.zone.label(),
-                range.process_label()
-            ));
-        }
-        if let Some(pose) = line.position.map(|i| program.steps[i].to) {
-            ui.monospace(format!(
-                "X {:.4} Y {:.4}\nZ {:.4} A {:.4}°",
-                pose.x, pose.y, pose.z, pose.a
-            ));
-        }
-    }
     ui.separator();
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let row_height =

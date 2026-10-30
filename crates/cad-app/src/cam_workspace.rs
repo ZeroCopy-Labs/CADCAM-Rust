@@ -116,6 +116,7 @@ pub struct Workspace {
     corrected: DisplayData,
     pub picking: PickCache,
     centers: BTreeMap<UnitId, [f64; 3]>,
+    pub scene_bounds: Option<([f64; 3], [f64; 3])>,
     // The first member ID represents a whole corrected unit in the existing pick cache.
     geometry_key: Option<(u64, Inputs, bool)>,
     pick_key: Option<(u64, Inputs, bool, bool, bool, bool)>,
@@ -142,6 +143,9 @@ pub fn prepare(state: &mut ViewerState) {
             .tube_section
             .as_ref()
             .map(|s| [s.center_y, s.center_z]);
+        workspace.scene_bounds = state
+            .trajectory_view
+            .scene_bounds(state.program.as_deref(), center);
         let units: BTreeMap<_, _> = state
             .analysis
             .plan
