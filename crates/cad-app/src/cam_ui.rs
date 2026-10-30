@@ -10,6 +10,7 @@ use crate::{
 pub struct Controls {
     pub tree_open: bool,
     pub properties_open: bool,
+    pub code_open: bool,
     pub settings_open: bool,
     pub canvas: Option<egui::Rect>,
     last_selection: BTreeSet<UnitId>,
@@ -22,6 +23,7 @@ impl Default for Controls {
         Self {
             tree_open: true,
             properties_open: false,
+            code_open: true,
             settings_open: false,
             canvas: None,
             last_selection: BTreeSet::new(),
@@ -41,6 +43,7 @@ pub enum Command {
     Source(BTreeSet<UnitId>),
     Context(egui::Pos2, BTreeSet<UnitId>),
     Step(usize),
+    CodeLine(usize),
     Fit,
     Iso,
     Top,
@@ -93,7 +96,20 @@ pub fn ribbon(
         ui.strong("加工");
         ui.weak("CAM 工作区");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.toggle_value(&mut state.cam_workspace.ui.properties_open, "单元属性");
+            if ui
+                .toggle_value(&mut state.cam_workspace.ui.code_open, "G 代码")
+                .changed()
+                && state.cam_workspace.ui.code_open
+            {
+                state.cam_workspace.ui.properties_open = false;
+            }
+            if ui
+                .toggle_value(&mut state.cam_workspace.ui.properties_open, "单元属性")
+                .changed()
+                && state.cam_workspace.ui.properties_open
+            {
+                state.cam_workspace.ui.code_open = false;
+            }
             ui.toggle_value(&mut state.cam_workspace.ui.tree_open, "加工树");
         });
     });
@@ -328,7 +344,7 @@ pub fn panels(
             .copied()
             .or_else(|| selection.cam_selected.first().copied());
         ui_state.last_selection = selection.cam_selected.clone();
-        if !selection.cam_selected.is_empty() {
+        if !selection.cam_selected.is_empty() && !ui_state.code_open {
             ui_state.properties_open = true;
         }
     }
@@ -516,20 +532,37 @@ pub fn panels(
     if revealed {
         state.cam_workspace.ui.reveal = None;
     }
-    let mut open = state.cam_workspace.ui.properties_open;
+    let mut open = state.cam_workspace.ui.properties_open || state.cam_workspace.ui.code_open;
     let mut close = false;
     if let Some(panel) = egui::Panel::right("cam_unit_properties")
-        .default_size(275.0)
+        .default_size(400.0)
         .min_size(180.0)
-        .max_size(max_width)
+        .max_size((root.ctx().viewport_rect().width() * 0.38).max(180.0))
         .resizable(true)
         .show_collapsible(root, &mut open, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("单元属性");
+                if ui
+                    .selectable_label(state.cam_workspace.ui.properties_open, "单元属性")
+                    .clicked()
+                {
+                    state.cam_workspace.ui.properties_open = true;
+                    state.cam_workspace.ui.code_open = false;
+                }
+                if ui
+                    .selectable_label(state.cam_workspace.ui.code_open, "G 代码")
+                    .clicked()
+                {
+                    state.cam_workspace.ui.properties_open = false;
+                    state.cam_workspace.ui.code_open = true;
+                }
                 close = ui.small_button("收起 ×").clicked();
             });
             let ready = editing_available(state);
             ui.add_enabled_ui(ready, |ui| {
+                if state.cam_workspace.ui.code_open {
+                    crate::cam_code::ui(ui, state, commands);
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("cam_inspector_scroll")
                     .show(ui, |ui| inspector(ui, state, selection, commands));
@@ -538,7 +571,10 @@ pub fn panels(
     {
         rects.push(panel.response.rect);
     }
-    state.cam_workspace.ui.properties_open = open && !close;
+    if !open || close {
+        state.cam_workspace.ui.properties_open = false;
+        state.cam_workspace.ui.code_open = false;
+    }
     state.cam_workspace.ui.canvas = Some(root.available_rect_before_wrap());
     rects
 }
@@ -1030,6 +1066,15 @@ pub fn execute(
         Command::Step(index) if state.derived.trajectory_current() => state
             .trajectory_view
             .focus_movement(index, state.trajectory.as_ref()),
+        Command::CodeLine(index) if ready && state.derived.trajectory_current() => {
+            if let Some(program) = state.program.clone() {
+                crate::cam_workspace::prepare(state);
+                state.trajectory_view.focus_code_line(index, &program);
+                if let Some(range) = program.lines.get(index).and_then(|l| l.origin.range) {
+                    selection.cam_selected = BTreeSet::from([program.ranges[range].unit_id]);
+                }
+            }
+        }
         Command::Context(position, units) if ready => {
             selection.cam_selected = units.clone();
             state.cam_parameters.open_context(position, units);

@@ -37,6 +37,14 @@ pub struct TrajectoryView {
     rate: f64,
     tick: Instant,
     fraction: f64,
+    code_cursor: Option<CodeCursor>,
+}
+
+struct CodeCursor {
+    line: usize,
+    range: Option<crate::cam_trajectory::TrajectoryUnitRange>,
+    position: Option<crate::gcode_program::EmittedMove>,
+    highlight: Vec<Segment>,
 }
 
 impl Default for TrajectoryView {
@@ -57,6 +65,7 @@ impl Default for TrajectoryView {
             rate: 120.0,
             tick: Instant::now(),
             fraction: 0.0,
+            code_cursor: None,
         }
     }
 }
@@ -73,12 +82,14 @@ impl TrajectoryView {
             self.version = None;
             self.segments.clear();
             self.playing = false;
+            self.code_cursor = None;
             return;
         };
         if self.version != version {
             self.segments = plot_segments(t);
             self.version = version;
-            self.index = self.index.min(t.moves.len() - 1);
+            self.index = 0;
+            self.code_cursor = None;
             self.playing = false;
             self.fraction = 0.0;
             self.zoom = 1.0;
@@ -88,6 +99,75 @@ impl TrajectoryView {
 
     pub(crate) fn segments(&self) -> &[Segment] {
         &self.segments
+    }
+
+    pub(crate) fn code_line(&self) -> Option<usize> {
+        self.code_cursor.as_ref().map(|c| c.line)
+    }
+
+    pub(crate) fn active_line(&self, program: &crate::gcode_program::Program) -> Option<usize> {
+        self.code_line()
+            .or_else(|| program.movement_lines.get(self.index).copied().flatten())
+    }
+
+    pub(crate) fn focus_code_line(
+        &mut self,
+        index: usize,
+        program: &crate::gcode_program::Program,
+    ) {
+        let Some(line) = program.lines.get(index) else {
+            return;
+        };
+        if let Some(movement) = line.origin.movement {
+            self.index = movement;
+        }
+        self.playing = false;
+        self.fraction = 0.0;
+        let mut highlight = Vec::new();
+        if let Some(step) = line.motion.map(|i| program.steps[i]) {
+            if let Some(from) = step.from {
+                highlight = plot_segments(&MachineTrajectory {
+                    moves: vec![
+                        crate::cam_trajectory::MachineMove {
+                            kind: MachineMoveKind::Rapid,
+                            pose: from,
+                        },
+                        crate::cam_trajectory::MachineMove {
+                            kind: step.kind,
+                            pose: step.to,
+                        },
+                    ],
+                    ..Default::default()
+                });
+            }
+        }
+        self.code_cursor = Some(CodeCursor {
+            line: index,
+            range: line.origin.range.map(|i| program.ranges[i]),
+            position: line.position.map(|i| program.steps[i]),
+            highlight,
+        });
+    }
+
+    fn current_pose(&self, t: &MachineTrajectory) -> Option<MachinePose> {
+        match &self.code_cursor {
+            Some(c) => c.position.map(|p| p.to),
+            None => t.moves.get(self.index).map(|m| m.pose),
+        }
+    }
+
+    fn current_range(
+        &self,
+        t: &MachineTrajectory,
+    ) -> Option<crate::cam_trajectory::TrajectoryUnitRange> {
+        match &self.code_cursor {
+            Some(c) => c.range,
+            None => t
+                .unit_ranges
+                .iter()
+                .find(|r| self.index >= r.start && self.index < r.end)
+                .copied(),
+        }
     }
 
     fn visible(
@@ -115,11 +195,7 @@ impl TrajectoryView {
         center: Option<[f64; 2]>,
     ) -> Option<([f64; 3], [f64; 3])> {
         let t = trajectory.filter(|_| self.version.is_some())?;
-        let order = t
-            .unit_ranges
-            .iter()
-            .find(|r| self.index >= r.start && self.index < r.end)
-            .map(|r| r.order);
+        let order = self.current_range(t).map(|r| r.order);
         let mut min = [f64::INFINITY; 3];
         let mut max = [f64::NEG_INFINITY; 3];
         for s in &self.segments {
@@ -164,6 +240,7 @@ impl TrajectoryView {
         let elapsed = self.tick.elapsed().as_secs_f64().min(0.25);
         self.tick = Instant::now();
         if self.playing {
+            self.code_cursor = None;
             self.fraction += elapsed * self.rate;
             let count = self.fraction.floor() as usize;
             self.fraction -= count as f64;
@@ -178,6 +255,7 @@ impl TrajectoryView {
                 .button(if self.playing { "暂停" } else { "播放" })
                 .clicked()
             {
+                self.code_cursor = None;
                 if self.index == t.moves.len() - 1 {
                     self.index = 0;
                 }
@@ -185,14 +263,19 @@ impl TrajectoryView {
                 self.tick = Instant::now();
             }
             if ui.small_button("起点").clicked() {
+                self.code_cursor = None;
                 self.index = 0;
                 self.fraction = 0.0;
             }
             if ui.small_button("上一段").clicked() {
+                self.code_cursor = None;
                 self.index = self.index.saturating_sub(1);
             }
-            ui.add(egui::Slider::new(&mut self.index, 0..=t.moves.len() - 1).text("运动段"));
+            if ui.add(egui::Slider::new(&mut self.index, 0..=t.moves.len() - 1).text("运动段")).changed() {
+                self.code_cursor = None;
+            }
             if ui.small_button("下一段").clicked() {
+                self.code_cursor = None;
                 self.index = (self.index + 1).min(t.moves.len() - 1);
             }
             ui.label("演示段/秒");
@@ -202,12 +285,16 @@ impl TrajectoryView {
                     .speed(10.0),
             );
         });
+        let Some(pose) = self.current_pose(t) else {
+            ui.small("当前代码行没有可确定的姿态；自定义运动或模态尚未解释。");
+            return rebuild;
+        };
         let m = t.moves[self.index];
-        let range = t.unit_ranges.iter().find(|r| self.index >= r.start && self.index < r.end);
+        let range = self.current_range(t);
         let order = range.map(|r| r.order);
         ui.small(range.map_or("进出场".into(), |r| format!("{} · {}", r.zone.label(), r.process_label())));
         ui.small(format!("{} · 编号 {} · X {:.3} Y {:.3} Z {:.3} A {:.3}° · 飞扫 {} 单元 / {} 加工段 · 主画布为工件相对刀路；播放不代表实际加工时间",
-        movement_label(m.kind), order.map_or("—".into(), |n| n.to_string()), m.pose.x,m.pose.y,m.pose.z,m.pose.a,t.fly_unit_count,t.fly_pass_count));
+        movement_label(m.kind), order.map_or("—".into(), |n| n.to_string()), pose.x,pose.y,pose.z,pose.a,t.fly_unit_count,t.fly_pass_count));
         rebuild
     }
 
@@ -224,14 +311,10 @@ impl TrajectoryView {
         let Some(t) = trajectory.filter(|_| self.version.is_some()) else {
             return;
         };
-        let order = t
-            .unit_ranges
-            .iter()
-            .find(|r| self.index >= r.start && self.index < r.end)
-            .map(|r| r.order);
+        let order = self.current_range(t).map(|r| r.order);
         for s in &self.segments {
             if !self.visible(s, order, display) { continue; }
-            let color = if s.movement == self.index {
+            let color = if self.code_cursor.is_none() && s.movement == self.index {
                 Color::srgb(1.0, 0.9, 0.1)
             } else if s.cutting {
                 Color::srgb(1.0, 0.48, 0.12)
@@ -246,7 +329,16 @@ impl TrajectoryView {
                 gizmos.line(a, b, color);
             }
         }
-        let pose = t.moves[self.index].pose;
+        if let Some(cursor) = &self.code_cursor {
+            for s in &cursor.highlight {
+                let allowed = display.paths && if s.cutting { display.cutting } else if s.fly { display.fly } else { display.rapid };
+                if !allowed { continue; }
+                let a = frame.point(workpiece(s.a, s.angles[0], center));
+                let b = frame.point(workpiece(s.b, s.angles[1], center));
+                if a.is_finite() && b.is_finite() { gizmos.line(a,b,Color::srgb(1.0,0.9,0.1)); }
+            }
+        }
+        let Some(pose) = self.current_pose(t) else { return; };
         let p = frame.point(workpiece(xyz(pose), pose.a, center));
         if display.toolhead && p.is_finite() {
             for direction in [Vec3::X, Vec3::Y, Vec3::Z] {
@@ -280,6 +372,7 @@ impl TrajectoryView {
         }
     }
     pub fn focus_movement(&mut self, index: usize, trajectory: Option<&MachineTrajectory>) {
+        self.code_cursor = None;
         if let Some(t) = trajectory.filter(|t| !t.moves.is_empty()) {
             self.index = index.min(t.moves.len() - 1);
             self.playing = false;
@@ -288,10 +381,12 @@ impl TrajectoryView {
     }
 
     pub fn focus_order(&mut self, order: u32, trajectory: Option<&MachineTrajectory>) {
+        self.code_cursor = None;
         if let Some(range) =
             trajectory.and_then(|t| t.unit_ranges.iter().find(|r| r.order == order))
         {
             self.index = range.start;
+            self.playing = false;
             self.fraction = 0.0;
         }
     }
@@ -334,13 +429,16 @@ impl TrajectoryView {
                 if ui.button("适应轨迹").clicked() { self.zoom = 1.0; self.pan = egui::Vec2::ZERO; }
             });
             ui.horizontal(|ui| {
-                if ui.button("上一段").clicked() { self.index = self.index.saturating_sub(1); }
-                ui.add(egui::Slider::new(&mut self.index, 0..=trajectory.moves.len()-1).text("运动点索引"));
-                if ui.button("下一段").clicked() { self.index = (self.index+1).min(trajectory.moves.len()-1); }
+                if ui.button("上一段").clicked() { self.code_cursor = None; self.index = self.index.saturating_sub(1); }
+                if ui.add(egui::Slider::new(&mut self.index, 0..=trajectory.moves.len()-1).text("运动点索引")).changed() { self.code_cursor = None; }
+                if ui.button("下一段").clicked() { self.code_cursor = None; self.index = (self.index+1).min(trajectory.moves.len()-1); }
             });
             let movement = trajectory.moves[self.index];
-            let pose = movement.pose;
-            let range = trajectory.unit_ranges.iter().find(|r| self.index >= r.start && self.index < r.end);
+            let Some(pose) = self.current_pose(trajectory) else {
+                ui.label("当前代码行没有可确定的姿态；自定义运动或模态尚未解释。");
+                return;
+            };
+            let range = self.current_range(trajectory);
             let unit = range.and_then(|r| analysis.plan.groups.iter().flat_map(|g| &g.units).find(|u| u.order == r.order));
             if let Some(range) = range { ui.small(range.process_label()); }
             ui.label(format!("点 {} / {} · {} · X {:.4}  Y {:.4}  Z {:.4}  A {:.4}°",
@@ -384,11 +482,18 @@ impl TrajectoryView {
             };
             let painter = painter.with_clip_rect(response.rect);
             for s in self.segments.iter().filter(visible) {
-                let selected = s.movement == self.index;
+                let selected = self.code_cursor.is_none() && s.movement == self.index;
                 let color = if selected { egui::Color32::YELLOW } else if s.cutting {
                     egui::Color32::from_rgb(255, 155, 40)
                 } else if s.fly { egui::Color32::from_rgb(190, 95, 255) } else { egui::Color32::from_rgb(50, 160, 245) };
                 painter.line_segment([screen(s.a), screen(s.b)], egui::Stroke::new(if selected {3.0} else {1.2}, color));
+            }
+            if let Some(cursor) = &self.code_cursor {
+                for s in &cursor.highlight {
+                    if (s.cutting && self.show_cutting) || (!s.cutting && self.show_rapid) {
+                        painter.line_segment([screen(s.a),screen(s.b)],egui::Stroke::new(3.0,egui::Color32::YELLOW));
+                    }
+                }
             }
             painter.circle_filled(screen([pose.x, pose.y, pose.z]), 4.0, egui::Color32::LIGHT_RED);
         });

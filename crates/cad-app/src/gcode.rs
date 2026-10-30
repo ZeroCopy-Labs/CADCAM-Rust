@@ -261,15 +261,23 @@ impl GCodeProfile {
             (profile, message)
         }
     }
-
 }
 
-pub fn render_gcode(trajectory: &MachineTrajectory, profile: &GCodeProfile) -> String {
+pub fn render_gcode(
+    trajectory: &MachineTrajectory,
+    profile: &GCodeProfile,
+) -> crate::gcode_program::Program {
+    use crate::gcode_program::{BlockKind, Builder};
     if trajectory.error.is_some() {
-        return String::new();
+        return Default::default();
     }
-    let mut lines: Vec<String> = Vec::new();
-    push_block(&mut lines, &profile.header);
+    let mut lines = Builder::new(
+        &trajectory.unit_ranges,
+        trajectory.moves.len(),
+        profile.line_ending.eq_ignore_ascii_case("lf"),
+        profile.decimals,
+    );
+    lines.block(&profile.header);
     let mut previous_pose: Option<MachinePose> = None;
     for (index, range) in trajectory.unit_ranges.iter().enumerate() {
         let start = range.start.min(trajectory.moves.len());
@@ -284,13 +292,17 @@ pub fn render_gcode(trajectory: &MachineTrajectory, profile: &GCodeProfile) -> S
             .unwrap_or_default();
         let moves = &trajectory.moves[start..end];
         let mut cutting = false;
-        for movement in moves {
+        lines.origin.range = Some(index);
+        for (offset, movement) in moves.iter().enumerate() {
+            lines.origin.movement = Some(start + offset);
             if movement.kind.is_cutting() != cutting {
                 if movement.kind.is_cutting() {
                     push_rule_headers(&mut lines, profile, &keys);
-                    push_block(&mut lines, &profile.unit_start);
+                    lines.set_block(BlockKind::UnitStart);
+                    lines.block(&profile.unit_start);
                 } else {
-                    push_block(&mut lines, &profile.unit_end);
+                    lines.set_block(BlockKind::UnitEnd);
+                    lines.block(&profile.unit_end);
                     push_rule_footers(&mut lines, profile, &keys);
                 }
                 cutting = movement.kind.is_cutting();
@@ -298,21 +310,17 @@ pub fn render_gcode(trajectory: &MachineTrajectory, profile: &GCodeProfile) -> S
             push_movement(&mut lines, movement, profile, &mut previous_pose);
         }
         if cutting {
-            push_block(&mut lines, &profile.unit_end);
+            lines.set_block(BlockKind::UnitEnd);
+            lines.block(&profile.unit_end);
             push_rule_footers(&mut lines, profile, &keys);
         }
     }
 
-    push_block(&mut lines, &profile.footer);
-
-    let ending = if profile.line_ending.eq_ignore_ascii_case("lf") {
-        "\n"
-    } else {
-        "\r\n"
-    };
-    let mut text = lines.join(ending);
-    text.push_str(ending);
-    text
+    lines.origin.range = None;
+    lines.origin.movement = None;
+    lines.set_block(BlockKind::FileFooter);
+    lines.block(&profile.footer);
+    lines.program
 }
 
 pub fn validate_trajectory(trajectory: &MachineTrajectory, profile: &GCodeProfile) -> Vec<String> {
@@ -396,58 +404,81 @@ pub fn validate_trajectory(trajectory: &MachineTrajectory, profile: &GCodeProfil
     issues
 }
 
-fn push_block(lines: &mut Vec<String>, block: &str) {
-    for line in block.lines() {
-        let line = line.trim();
-        if !line.is_empty() {
-            lines.push(line.to_string());
-        }
-    }
-}
-
-fn push_rule_headers(lines: &mut Vec<String>, profile: &GCodeProfile, keys: &[UnitRuleKeys]) {
+fn push_rule_headers(
+    lines: &mut crate::gcode_program::Builder,
+    profile: &GCodeProfile,
+    keys: &[UnitRuleKeys],
+) {
+    use crate::gcode_program::BlockKind;
     for key in keys {
         let rules = [
-            profile.entity_type_rules.get(&key.entity_type),
-            profile.layer_rules.get(&key.layer),
-            profile.color_rules.get(&key.color),
+            (
+                BlockKind::TypeHeader,
+                profile.entity_type_rules.get(&key.entity_type),
+            ),
+            (BlockKind::LayerHeader, profile.layer_rules.get(&key.layer)),
+            (BlockKind::ColorHeader, profile.color_rules.get(&key.color)),
         ];
-        for rule in rules.into_iter().flatten() {
-            push_block(lines, &rule.header);
+        for (kind, rule) in rules {
+            if let Some(rule) = rule {
+                lines.set_block(kind);
+                lines.block(&rule.header);
+            }
         }
     }
 }
 
-fn push_rule_footers(lines: &mut Vec<String>, profile: &GCodeProfile, keys: &[UnitRuleKeys]) {
+fn push_rule_footers(
+    lines: &mut crate::gcode_program::Builder,
+    profile: &GCodeProfile,
+    keys: &[UnitRuleKeys],
+) {
+    use crate::gcode_program::BlockKind;
     for key in keys.iter().rev() {
         let rules = [
-            profile.color_rules.get(&key.color),
-            profile.layer_rules.get(&key.layer),
-            profile.entity_type_rules.get(&key.entity_type),
+            (BlockKind::ColorFooter, profile.color_rules.get(&key.color)),
+            (BlockKind::LayerFooter, profile.layer_rules.get(&key.layer)),
+            (
+                BlockKind::TypeFooter,
+                profile.entity_type_rules.get(&key.entity_type),
+            ),
         ];
-        for rule in rules.into_iter().flatten() {
-            push_block(lines, &rule.footer);
+        for (kind, rule) in rules {
+            if let Some(rule) = rule {
+                lines.set_block(kind);
+                lines.block(&rule.footer);
+            }
         }
     }
 }
 
 fn push_movement(
-    lines: &mut Vec<String>,
+    lines: &mut crate::gcode_program::Builder,
     movement: &MachineMove,
     profile: &GCodeProfile,
     previous_pose: &mut Option<MachinePose>,
 ) {
     match movement.kind {
-        MachineMoveKind::Rapid => lines.push(rapid_line(movement, profile)),
-        MachineMoveKind::FlyTransfer => lines.push(cutting_line(movement, profile)),
-        MachineMoveKind::Cutting => lines.push(cutting_line(movement, profile)),
+        MachineMoveKind::Rapid => lines.movement(
+            rapid_line(movement, profile),
+            movement.pose,
+            movement.kind,
+            matches!(
+                profile.rapid.trim().to_ascii_uppercase().as_str(),
+                "G0" | "G00"
+            ),
+            None,
+        ),
+        MachineMoveKind::FlyTransfer | MachineMoveKind::Cutting => {
+            push_linear(lines, movement, profile)
+        }
         MachineMoveKind::Arc {
             clockwise,
             plane,
             center,
         } => {
             let Some(start) = *previous_pose else {
-                lines.push(cutting_line(movement, profile));
+                push_linear(lines, movement, profile);
                 *previous_pose = Some(movement.pose);
                 return;
             };
@@ -456,22 +487,47 @@ fn push_movement(
                 *previous_pose = Some(movement.pose);
                 return;
             }
-            lines.push(
-                match plane {
-                    ArcPlane::XY => "G17",
-                    ArcPlane::XZ => "G18",
-                    ArcPlane::YZ => "G19",
-                }
-                .to_string(),
+            lines.plane(match plane {
+                ArcPlane::XY => "G17",
+                ArcPlane::XZ => "G18",
+                ArcPlane::YZ => "G19",
+            });
+            lines.movement(
+                arc_line(movement, start, center, clockwise, plane, profile),
+                movement.pose,
+                movement.kind,
+                true,
+                Some(start),
             );
-            lines.push(arc_line(movement, start, center, clockwise, plane, profile));
         }
     }
     *previous_pose = Some(movement.pose);
 }
 
+fn push_linear(
+    lines: &mut crate::gcode_program::Builder,
+    movement: &MachineMove,
+    profile: &GCodeProfile,
+) {
+    let kind = if movement.kind == MachineMoveKind::FlyTransfer {
+        movement.kind
+    } else {
+        MachineMoveKind::Cutting
+    };
+    lines.movement(
+        cutting_line(movement, profile),
+        movement.pose,
+        kind,
+        matches!(
+            profile.cutting.trim().to_ascii_uppercase().as_str(),
+            "G1" | "G01"
+        ),
+        None,
+    );
+}
+
 fn push_arc_polyline(
-    lines: &mut Vec<String>,
+    lines: &mut crate::gcode_program::Builder,
     movement: &MachineMove,
     start: MachinePose,
     center: [f64; 3],
@@ -507,7 +563,7 @@ fn push_arc_polyline(
         ),
     };
     if !radius.is_finite() || radius <= 1.0e-9 {
-        lines.push(cutting_line(movement, profile));
+        push_linear(lines, movement, profile);
         return;
     }
     let start_angle = start_v.atan2(start_u);
@@ -523,7 +579,7 @@ fn push_arc_polyline(
         }
     }
     if delta.abs() <= 1.0e-9 {
-        lines.push(cutting_line(movement, profile));
+        push_linear(lines, movement, profile);
         return;
     }
     let tolerance = profile.arc_tolerance.max(1.0e-6);
@@ -556,9 +612,9 @@ fn push_arc_polyline(
             kind: MachineMoveKind::Cutting,
             pose: MachinePose { x, y, z, a: end.a },
         };
-        lines.push(cutting_line(&point, profile));
+        push_linear(lines, &point, profile);
     }
-    lines.push(cutting_line(movement, profile));
+    push_linear(lines, movement, profile);
 }
 
 fn rapid_line(movement: &MachineMove, profile: &GCodeProfile) -> String {
@@ -615,7 +671,7 @@ fn format_axis(pose: MachinePose, decimals: usize) -> String {
     )
 }
 
-fn format_number(value: f64, decimals: usize) -> String {
+pub(crate) fn format_number(value: f64, decimals: usize) -> String {
     let decimals = decimals.min(9);
     if decimals == 0 {
         let formatted = format!("{value:.0}");
@@ -698,7 +754,7 @@ mod tests {
         let mut profile = GCodeProfile::default();
         profile.arc_output = false;
         profile.arc_tolerance = 0.05;
-        let text = render_gcode(&trajectory, &profile);
+        let text = render_gcode(&trajectory, &profile).text;
         assert!(!text.contains("G02"));
         assert!(!text.contains("G03"));
         assert!(text.lines().filter(|line| line.starts_with("G01")).count() > 1);

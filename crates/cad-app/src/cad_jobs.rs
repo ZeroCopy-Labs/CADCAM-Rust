@@ -103,6 +103,7 @@ pub struct Calculated {
     pub cam: cam::CamModel,
     pub analysis: cam_analysis::CamAnalysis,
     pub trajectory: cam_trajectory::MachineTrajectory,
+    pub program: Option<Arc<crate::gcode_program::Program>>,
     pub error: Option<String>,
 }
 pub struct Prepared {
@@ -228,6 +229,7 @@ impl Tasks {
                 5 => "加工分析",
                 6 => "四轴轨迹",
                 7 => "单位解析",
+                8 => "G-code 生成",
                 _ => "准备",
             };
             format!(
@@ -313,6 +315,19 @@ fn trajectory(
         cam_trajectory::build_trajectory(machining, cam, analysis, profile.rotary_config())
     })
 }
+fn program(
+    run: &mut Run,
+    trajectory: &cam_trajectory::MachineTrajectory,
+    profile: &gcode::GCodeProfile,
+) -> Result<Option<Arc<crate::gcode_program::Program>>, String> {
+    run.phase(8, "G-code 生成", || {
+        (trajectory.error.is_none()
+            && !trajectory.moves.is_empty()
+            && !trajectory.unit_ranges.is_empty())
+        .then(|| Arc::new(gcode::render_gcode(trajectory, profile)))
+    })
+}
+
 fn calculate(
     run: &mut Run,
     source: Source,
@@ -339,12 +354,14 @@ fn calculate(
         Source::Cached(machining) => (machining, None, old, analysis),
     };
     let trajectory = trajectory(run, &machining, &cam, &mut analysis, profile, &error)?;
+    let program = program(run, &trajectory, profile)?;
     Ok(Calculated {
         machining,
         error,
         cam,
         analysis,
         trajectory,
+        program,
     })
 }
 fn prepare(mut candidate: Candidate, run: &mut Run) -> Result<Output, String> {
@@ -378,6 +395,7 @@ fn prepare(mut candidate: Candidate, run: &mut Run) -> Result<Output, String> {
         &candidate.profile,
         &error,
     )?;
+    let program = program(run, &trajectory, &candidate.profile)?;
     Ok(Output::Opened(Prepared {
         candidate,
         display,
@@ -386,6 +404,7 @@ fn prepare(mut candidate: Candidate, run: &mut Run) -> Result<Output, String> {
             cam,
             analysis,
             trajectory,
+            program,
             error,
         },
     }))
@@ -479,6 +498,7 @@ pub fn rebuild(state: &mut ViewerState) {
     let guard = Guard::capture(state);
     state.derived.trajectory = None;
     state.trajectory = None;
+    state.program = None;
     state.tasks.request(guard, Intent::Rebuild);
 }
 pub fn ensure(state: &mut ViewerState, action: Follow) -> bool {
@@ -578,6 +598,7 @@ pub fn poll(mut state: ResMut<ViewerState>) {
                         }
                         state.analysis = result.analysis;
                         state.trajectory = Some(result.trajectory);
+                        state.program = result.program;
                         state.derived.geometry_ready();
                         state.derived.trajectory = Some(state.derived.inputs);
                         for slot in &mut state.manual_pair {

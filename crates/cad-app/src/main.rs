@@ -45,6 +45,7 @@ mod cad_view;
 mod cad_workspace;
 mod cam;
 mod cam_analysis;
+mod cam_code;
 mod cam_fly;
 mod cam_parameters;
 mod cam_rect;
@@ -57,6 +58,7 @@ mod cam_wall;
 mod cam_workspace;
 mod display;
 mod gcode;
+mod gcode_program;
 
 const BACKGROUND: Color = Color::srgb(0.035, 0.045, 0.060);
 const RECENT_LIMIT: usize = 10;
@@ -110,6 +112,8 @@ struct ViewerState {
     manual_tube: cam_analysis::TubeSection,
     manual_pair: [Option<cam::UnitId>; 2],
     trajectory: Option<cam_trajectory::MachineTrajectory>,
+    program: Option<Arc<gcode_program::Program>>,
+    code_view: cam_code::View,
     trajectory_view: cam_view::TrajectoryView,
     cam_workspace: cam_workspace::Workspace,
     cam_parameters: cam_parameters::Controls,
@@ -6109,6 +6113,11 @@ fn open_trajectory_view(state: &mut ViewerState, selected: &BTreeSet<cam::UnitId
         state.trajectory_view.open = true;
         return;
     }
+    cam_workspace::prepare(state);
+    if state.trajectory_view.code_line().is_some() {
+        state.trajectory_view.open = true;
+        return;
+    }
     if let Some(order) = state
         .analysis
         .plan
@@ -6290,8 +6299,11 @@ fn export_gcode_file(state: &mut ViewerState) {
         return;
     };
 
-    let text = gcode::render_gcode(trajectory, &state.gcode_profile);
-    match fs::write(&path, text) {
+    let Some(program) = state.program.as_ref() else {
+        push_message(state, "G 代码生成结果不可用，请重新计算");
+        return;
+    };
+    match fs::write(&path, program.text.as_bytes()) {
         Ok(()) => push_message(state, format!("已导出 G 代码：{}", path.display())),
         Err(error) => push_message(state, format!("导出 G 代码失败：{error}")),
     }
@@ -6326,8 +6338,11 @@ fn quick_export_gcode_file(state: &mut ViewerState) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let text = gcode::render_gcode(trajectory, &state.gcode_profile);
-    match fs::write(&path, text) {
+    let Some(program) = state.program.as_ref() else {
+        push_message(state, "G 代码生成结果不可用，请重新计算");
+        return;
+    };
+    match fs::write(&path, program.text.as_bytes()) {
         Ok(()) => push_message(state, format!("快速导出 G 代码：{}", path.display())),
         Err(error) => push_message(state, format!("快速导出 G 代码失败：{error}")),
     }

@@ -119,6 +119,7 @@ fn install_data(
             state.cam = calculated.cam;
             state.analysis = calculated.analysis;
             state.trajectory = Some(calculated.trajectory);
+            state.program = calculated.program;
             state.excluded = excluded;
         } else {
             state.display = display::build_display(document);
@@ -163,6 +164,7 @@ fn install_data(
     state.manual_pair = [None, None];
     if !prepared {
         state.trajectory = None;
+        state.program = None;
     }
     state.drawing = drawing;
     state.derived = Default::default();
@@ -191,6 +193,7 @@ fn install_data(
     state.dynamic_input.reset_fields();
     state.cad_workspace.context = None;
     state.trajectory_view = Default::default();
+    state.code_view = Default::default();
     state.cam_parameters = Default::default();
     state.command_input.clear();
     state.cad_history.clear();
