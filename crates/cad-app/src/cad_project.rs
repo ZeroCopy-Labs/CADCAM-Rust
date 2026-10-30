@@ -99,6 +99,12 @@ pub fn save(state: &mut ViewerState, save_as: bool) -> bool {
         {
             return Err("项目文件必须使用 .cadcam 扩展名".to_string());
         }
+        if !state.gcode_profile.machining_z_offset.is_finite()
+            || state.gcode_profile.machining_z_offset < 0.0
+            || state.analysis.z_overrides.values().any(|h| !h.is_finite() || *h < 0.0)
+        {
+            return Err("Z 修正必须为有限非负值".into());
+        }
         let project = Project {
             format: "CADCAM-Rust".into(),
             version: 1,
@@ -145,9 +151,10 @@ pub struct ProjectCandidate {
     pub setup: MachiningSetup,
     pub source: Option<PathBuf>,
     pub migrated: bool,
+    pub z_migrated: bool,
 }
 pub fn read(path: &Path) -> Result<ProjectCandidate, String> {
-    let project: Project = serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
+    let mut project: Project = serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     if project.format != "CADCAM-Rust" || project.version != 1 {
         return Err("不支持此项目格式或版本，当前工作已保留".to_string());
@@ -156,10 +163,11 @@ pub fn read(path: &Path) -> Result<ProjectCandidate, String> {
     if project.excluded.iter().any(|id| !known.contains(id)) {
         return Err("项目参考对象包含未知图元 ID".to_string());
     }
+    let z_migrated = project.profile.migrate_z_offset();
     let source = project.drawing.source.file_path.clone();
     let previous_count = project.drawing.entities.len();
     let drawing = cad_core::EditableDrawing::from_project(project.drawing)?;
-    let migrated = drawing.document().entities.len() != previous_count;
+    let migrated = z_migrated || drawing.document().entities.len() != previous_count;
     let mut excluded = project.excluded;
     excluded.extend(
         drawing
@@ -176,6 +184,7 @@ pub fn read(path: &Path) -> Result<ProjectCandidate, String> {
         setup: project.machining,
         source,
         migrated,
+        z_migrated,
     })
 }
 
@@ -184,6 +193,7 @@ pub fn finish_open(
     path: &Path,
     source: Option<PathBuf>,
     migrated: bool,
+    z_migrated: bool,
     different_profile: bool,
 ) {
     let normal = path
@@ -210,6 +220,9 @@ pub fn finish_open(
             state,
             format!("原始来源不存在：{}；当前使用项目内嵌图纸", source.display()),
         );
+    }
+    if z_migrated {
+        crate::push_message(state, "项目旧负 Z 修正已在当前会话归零，原文件未改写；请主动保存确认");
     }
     if different_profile {
         crate::push_message(

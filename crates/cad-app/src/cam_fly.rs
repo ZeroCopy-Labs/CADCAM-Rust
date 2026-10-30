@@ -60,9 +60,10 @@ struct Hole {
     backward: Vec<Point>,
     row: f64,
     surface: f64,
+    height: f64,
     width: f64,
 }
-fn hole(unit: &PlanUnit, display: &DisplayData, cam: &CamModel) -> Option<Hole> {
+fn hole(unit: &PlanUnit, display: &DisplayData, cam: &CamModel, height: f64) -> Option<Hole> {
     if unit.machining_cut || !cam.unit(unit.unit_id)?.closed {
         return None;
     }
@@ -142,6 +143,7 @@ fn hole(unit: &PlanUnit, display: &DisplayData, cam: &CamModel) -> Option<Hole> 
         backward,
         row,
         surface,
+        height,
         width: max - min,
     })
 }
@@ -152,6 +154,8 @@ pub fn operations(
     cam: &CamModel,
     config: FlyConfig,
     overcut: f64,
+    analysis: &crate::cam_analysis::CamAnalysis,
+    default_z: f64,
 ) -> Vec<Operation> {
     if !config.enabled || overcut > 1e-9 {
         return group.units.iter().map(ordinary).collect();
@@ -159,7 +163,12 @@ pub fn operations(
     let mut output = Vec::new();
     let mut i = 0;
     while i < group.units.len() {
-        let Some(first) = hole(&group.units[i], display, cam) else {
+        let Some(first) = hole(
+            &group.units[i],
+            display,
+            cam,
+            analysis.z_offset(group.units[i].unit_id, default_z),
+        ) else {
             output.push(ordinary(&group.units[i]));
             i += 1;
             continue;
@@ -169,7 +178,12 @@ pub fn operations(
         let mut holes = vec![first];
         i += 1;
         while i < group.units.len() {
-            let Some(next) = hole(&group.units[i], display, cam) else {
+            let Some(next) = hole(
+                &group.units[i],
+                display,
+                cam,
+                analysis.z_offset(group.units[i].unit_id, default_z),
+            ) else {
                 break;
             };
             holes.push(next);
@@ -177,10 +191,11 @@ pub fn operations(
         }
         let mut surfaces: Vec<Vec<Hole>> = Vec::new();
         for h in holes {
-            if let Some(surface) = surfaces
-                .iter_mut()
-                .find(|s| s[0].unit.zone == h.unit.zone && (s[0].surface - h.surface).abs() <= 1e-5)
-            {
+            if let Some(surface) = surfaces.iter_mut().find(|s| {
+                s[0].height == h.height
+                    && s[0].unit.zone == h.unit.zone
+                    && (s[0].surface - h.surface).abs() <= 1e-5
+            }) {
                 surface.push(h);
             } else {
                 surfaces.push(vec![h]);

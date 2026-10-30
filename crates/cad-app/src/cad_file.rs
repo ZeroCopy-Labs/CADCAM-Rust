@@ -40,8 +40,8 @@ pub(super) fn install_prepared(state: &mut ViewerState, prepared: super::cad_job
         Some(c.drawing),
         Some((prepared.display, prepared.calculated, c.excluded)),
     );
-    if let Some((source, migrated)) = origin {
-        super::cad_project::finish_open(state, &path, source, migrated, different);
+    if let Some((source, migrated, z_migrated)) = origin {
+        super::cad_project::finish_open(state, &path, source, migrated, z_migrated, different);
     } else {
         if !recovered {
             remember_recent(state, &std::fs::canonicalize(&path).unwrap_or(path));
@@ -191,6 +191,7 @@ fn install_data(
     state.dynamic_input.reset_fields();
     state.cad_workspace.context = None;
     state.trajectory_view = Default::default();
+    state.cam_parameters = Default::default();
     state.command_input.clear();
     state.cad_history.clear();
 

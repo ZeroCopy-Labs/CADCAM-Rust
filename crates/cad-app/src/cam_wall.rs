@@ -2,7 +2,7 @@
 
 use crate::cam_analysis::{EndCutSide, TubeSection};
 
-/// Return the one-sided X correction from the pose with Z offset but unchanged source X.
+/// Return the one-sided X correction from the base pose before independent Z translation or X correction.
 pub fn end_cut_allowance(
     section: &TubeSection,
     thickness: f64,

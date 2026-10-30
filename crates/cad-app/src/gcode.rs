@@ -119,8 +119,8 @@ impl GCodeProfile {
         {
             return Some(error);
         }
-        if !self.machining_z_offset.is_finite() {
-            return Some("加工面 Z 修正必须是有限数值");
+        if !self.machining_z_offset.is_finite() || self.machining_z_offset < 0.0 {
+            return Some("默认 Z 修正必须为有限非负值");
         }
         if !self.rotation_safety_clearance.is_finite() || self.rotation_safety_clearance < 0.0 {
             return Some("旋转安全抬刀距离非法");
@@ -208,13 +208,23 @@ impl GCodeProfile {
         }
     }
 
-    pub fn load(path: &Path) -> Result<Self, String> {
+    pub fn migrate_z_offset(&mut self) -> bool {
+        if self.machining_z_offset.is_finite() && self.machining_z_offset < 0.0 {
+            self.machining_z_offset = 0.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn load(path: &Path) -> Result<(Self, bool), String> {
         let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
-        let profile: Self = toml::from_str(&text).map_err(|error| error.to_string())?;
+        let mut profile: Self = toml::from_str(&text).map_err(|error| error.to_string())?;
+        let migrated = profile.migrate_z_offset();
         if let Some(error) = profile.validation_error() {
             return Err(error.to_string());
         }
-        Ok(profile)
+        Ok((profile, migrated))
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -228,24 +238,30 @@ impl GCodeProfile {
         fs::write(path, text).map_err(|error| error.to_string())
     }
 
-    pub fn load_or_create(path: &Path) -> Self {
+    pub fn load_or_create(path: &Path) -> (Self, Option<String>) {
         if path.exists() {
             match Self::load(path) {
-                Ok(profile) => {
-                    // Rewrite valid files so newly added fields appear in TOML.
-                    let _ = profile.save(path);
-                    profile
-                }
-                // Keep an unreadable file untouched; the user may have a
-                // hand-edited or newer-format profile worth recovering.
-                Err(_) => Self::default(),
+                Ok((profile, migrated)) => (
+                    profile,
+                    migrated.then(|| {
+                        "旧配置的负 Z 修正已在当前会话归零；原文件未改写，请主动保存确认".into()
+                    }),
+                ),
+                Err(error) => (
+                    Self::default(),
+                    Some(format!("配置读取失败，使用默认值且保留原文件：{error}")),
+                ),
             }
         } else {
             let profile = Self::default();
-            let _ = profile.save(path);
-            profile
+            let message = profile
+                .save(path)
+                .err()
+                .map(|e| format!("默认配置创建失败：{e}"));
+            (profile, message)
         }
     }
+
 }
 
 pub fn render_gcode(trajectory: &MachineTrajectory, profile: &GCodeProfile) -> String {

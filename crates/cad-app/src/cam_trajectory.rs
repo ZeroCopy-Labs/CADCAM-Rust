@@ -199,6 +199,18 @@ pub fn build_trajectory(
     analysis: &CamAnalysis,
     config: RotaryConfig,
 ) -> MachineTrajectory {
+    if !config.machining_z_offset.is_finite()
+        || config.machining_z_offset < 0.0
+        || analysis
+            .z_overrides
+            .values()
+            .any(|h| !h.is_finite() || *h < 0.0)
+    {
+        return MachineTrajectory {
+            error: Some("Z 修正必须为有限非负值".into()),
+            ..Default::default()
+        };
+    }
     if let Some(error) = config.fly.validation_error() {
         return MachineTrajectory {
             error: Some(error.into()),
@@ -271,7 +283,7 @@ pub fn build_trajectory(
         .max(section.half_z());
     let safe_z = center_z
         + radius_y.hypot(radius_z)
-        + config.machining_z_offset.max(0.0)
+        + analysis.max_z_offset(config.machining_z_offset)
         + config.rotation_safety_clearance;
     if !safe_z.is_finite() {
         return MachineTrajectory::default();
@@ -284,14 +296,21 @@ pub fn build_trajectory(
     let mut fly_units = BTreeSet::new();
     let mut fly_pass_count = 0;
     let mut previous_end = config.initial_position;
-    let mut previous_surface: Option<TubeZone> = None;
+    let mut previous_surface: Option<(TubeZone, f64)> = None;
     let mut corrected_sections = BTreeMap::new();
 
     for group in &analysis.plan.groups {
-        for operation in
-            crate::cam_fly::operations(group, display, cam, config.fly, config.overcut_distance)
-        {
+        for operation in crate::cam_fly::operations(
+            group,
+            display,
+            cam,
+            config.fly,
+            config.overcut_distance,
+            analysis,
+            config.machining_z_offset,
+        ) {
             let unit = &operation.unit;
+            let height = analysis.z_offset(unit.unit_id, config.machining_z_offset);
             let side = analysis.end_cut_side(unit.unit_id);
             let wall_cut = config.end_cut_correction && side != EndCutSide::Section;
             if config.end_cut_correction
@@ -392,31 +411,14 @@ pub fn build_trajectory(
                     unwrap_angle(previous_a, angle)
                 };
                 let pose = match mode {
-                    PoseMode::Radial => radial_pose(
-                        *point,
-                        center_y,
-                        center_z,
-                        aligned,
-                        config.machining_z_offset,
-                    ),
-                    PoseMode::Rotating => pose_from_point(
-                        *point,
-                        center_y,
-                        center_z,
-                        aligned,
-                        config.machining_z_offset,
-                    ),
+                    PoseMode::Radial => radial_pose(*point, center_y, center_z, aligned),
+                    PoseMode::Rotating => pose_from_point(*point, center_y, center_z, aligned),
                 };
                 poses.push(pose);
                 previous_a = aligned;
             }
             let mut cut_slopes = None;
-            if wall_cut
-                || (config.machining_z_offset != 0.0
-                    && poses
-                        .iter()
-                        .any(|pose| (pose.a - poses[0].a).abs() > 1.0e-9))
-            {
+            if wall_cut {
                 let source = &path[..source_point_count];
                 let direction = if unit.machining_cut {
                     section_cut_direction(source, section)
@@ -460,13 +462,6 @@ pub fn build_trajectory(
                         }
                     }
                 }
-            } else if let Some([y_slope, z_slope]) = cut_slopes {
-                // End cuts already account for Z in their inner-wall projection.
-                for pose in &mut poses {
-                    let (sin, cos) = pose.a.to_radians().sin_cos();
-                    // In workpiece coordinates the machine-Z offset is (dY, dZ) = h*(sin A, cos A).
-                    pose.x += config.machining_z_offset * (y_slope * sin + z_slope * cos);
-                }
             }
             if wall_cut {
                 corrected_sections.insert(
@@ -495,6 +490,10 @@ pub fn build_trajectory(
                     }
                 }
             }
+            // Independent machine-Z translation, after X allowance and overcut construction.
+            for pose in &mut poses {
+                pose.z += height;
+            }
             if poses.iter().any(|pose| !finite_pose(*pose)) {
                 return MachineTrajectory::default();
             }
@@ -510,10 +509,9 @@ pub fn build_trajectory(
                     push_rapid(&mut moves, initial);
                 }
             }
-            let surface = if !unit.machining_cut
-                && flat_surface(unit.zone, section, &poses, config.machining_z_offset)
+            let surface = if !unit.machining_cut && flat_surface(unit.zone, section, &poses, height)
             {
-                Some(unit.zone)
+                Some((unit.zone, height))
             } else {
                 None
             };
@@ -529,16 +527,8 @@ pub fn build_trajectory(
                     config.output_decimals,
                 ));
             }
-            if let Some(arc) = arc_cut_info(
-                display,
-                cam,
-                unit,
-                &poses,
-                center_y,
-                center_z,
-                config.machining_z_offset,
-            )
-            .filter(|_| !operation.flying)
+            if let Some(arc) = arc_cut_info(display, cam, unit, &poses, center_y, center_z, height)
+                .filter(|_| !operation.flying)
             {
                 if arc.full_circle && poses.len() >= 4 {
                     let mid = poses[arc.mid_index];
@@ -972,6 +962,7 @@ fn valid_config(config: RotaryConfig) -> bool {
     ]
     .iter()
     .all(|value| value.is_finite())
+        && config.machining_z_offset >= 0.0
         && config.rotation_safety_clearance >= 0.0
         && config.same_zone_clearance >= 0.0
         && config.overcut_distance >= 0.0
@@ -1004,7 +995,9 @@ fn build_without_tube_section(
     let Some(bounds) = display.bounds else {
         return MachineTrajectory::default();
     };
-    let safe_z = bounds.max_z + config.rotation_safety_clearance.max(1.0);
+    let safe_z = bounds.max_z
+        + analysis.max_z_offset(config.machining_z_offset)
+        + config.rotation_safety_clearance.max(1.0);
     let mut moves = Vec::new();
     let mut unit_ranges = Vec::new();
     let mut unit_rules = Vec::new();
@@ -1034,10 +1027,11 @@ fn build_without_tube_section(
                 wrap_angle_180(config.a_offset_degrees),
                 config.keep_continuous_angle,
             );
+            let height = analysis.z_offset(unit.unit_id, config.machining_z_offset);
             let to_pose = |point: [f64; 3]| MachinePose {
                 x: point[0],
                 y: point[1],
-                z: point[2],
+                z: point[2] + height,
                 a: angle,
             };
             let first = to_pose(path[0]);
@@ -1288,20 +1282,14 @@ fn section_point_pose(point: [f64; 3], section: &TubeSection) -> (f64, PoseMode)
     (raw_angle, PoseMode::Rotating)
 }
 
-fn radial_pose(
-    point: [f64; 3],
-    center_y: f64,
-    center_z: f64,
-    angle_degrees: f64,
-    machining_z_offset: f64,
-) -> MachinePose {
+fn radial_pose(point: [f64; 3], center_y: f64, center_z: f64, angle_degrees: f64) -> MachinePose {
     let dy = point[1] - center_y;
     let dz = point[2] - center_z;
     let radius = dy.hypot(dz);
     MachinePose {
         x: point[0],
         y: center_y,
-        z: center_z + radius + machining_z_offset,
+        z: center_z + radius,
         a: angle_degrees,
     }
 }
@@ -1350,7 +1338,6 @@ fn pose_from_point(
     center_y: f64,
     center_z: f64,
     angle_degrees: f64,
-    machining_z_offset: f64,
 ) -> MachinePose {
     let angle = angle_degrees.to_radians();
     let (sin, cos) = angle.sin_cos();
@@ -1361,7 +1348,7 @@ fn pose_from_point(
     MachinePose {
         x: point[0],
         y: center_y + machine_y,
-        z: center_z + machine_z + machining_z_offset,
+        z: center_z + machine_z,
         a: angle_degrees,
     }
 }

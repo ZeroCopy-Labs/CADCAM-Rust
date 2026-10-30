@@ -95,7 +95,7 @@ pub struct Candidate {
     pub profile: gcode::GCodeProfile,
     pub excluded: BTreeSet<u32>,
     pub setup: Option<cam_analysis::MachiningSetup>,
-    pub project: Option<(Option<PathBuf>, bool)>,
+    pub project: Option<(Option<PathBuf>, bool, bool)>,
     pub recovered: bool,
 }
 pub struct Calculated {
@@ -410,7 +410,7 @@ fn execute(work: Work, run: &mut Run) -> Result<Output, String> {
                             excluded: p.excluded,
                             profile: p.profile,
                             setup: Some(p.setup),
-                            project: Some((p.source, p.migrated)),
+                            project: Some((p.source, p.migrated, p.z_migrated)),
                             recovered: false,
                             path,
                         })

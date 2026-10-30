@@ -499,6 +499,7 @@ pub struct CamAnalysis {
     pub section_overrides: BTreeMap<UnitId, bool>,
     pub manual_orders: BTreeMap<(Option<UnitId>, Option<UnitId>), Vec<UnitId>>,
     pub pending_arrangements: Vec<String>,
+    pub z_overrides: BTreeMap<UnitId, f64>,
 }
 
 /// Formal machining choices only; paths, fitted candidates and trajectories are rebuilt.
@@ -513,6 +514,8 @@ pub struct MachiningSetup {
     pub trims: BTreeSet<UnitId>,
     pub orders: Vec<ManualOrder>,
     pub pending: Vec<String>,
+    #[serde(default)]
+    pub z_overrides: BTreeMap<UnitId, f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -543,11 +546,25 @@ impl Default for CamAnalysis {
             section_overrides: BTreeMap::new(),
             manual_orders: BTreeMap::new(),
             pending_arrangements: Vec::new(),
+            z_overrides: BTreeMap::new(),
         }
     }
 }
 
 impl CamAnalysis {
+    pub fn z_offset(&self, unit: UnitId, default: f64) -> f64 {
+        self.z_overrides.get(&unit).copied().unwrap_or(default)
+    }
+
+    pub fn max_z_offset(&self, default: f64) -> f64 {
+        self.plan
+            .groups
+            .iter()
+            .flat_map(|g| &g.units)
+            .map(|u| self.z_offset(u.unit_id, default))
+            .fold(0.0, f64::max)
+    }
+
     pub fn setup(&self) -> MachiningSetup {
         MachiningSetup {
             tube: self.tube_section.clone(),
@@ -558,6 +575,7 @@ impl CamAnalysis {
             pairs: self.section_pairs.clone(),
             trims: self.trim_sections.clone(),
             pending: self.pending_arrangements.clone(),
+            z_overrides: self.z_overrides.clone(),
             orders: self
                 .manual_orders
                 .iter()
@@ -575,6 +593,10 @@ impl CamAnalysis {
         display: &DisplayData,
         cam: &CamModel,
     ) -> Result<Self, String> {
+        if setup.z_overrides.values().any(|h| !h.is_finite() || *h < 0.0)
+        {
+            return Err("项目单元 Z 修正必须为有限非负值".into());
+        }
         if let Some(tube) = &setup.tube {
             if ![
                 tube.center_y,
@@ -623,6 +645,7 @@ impl CamAnalysis {
                 .map(|o| ((o.left, o.right), o.units))
                 .collect(),
             pending_arrangements: setup.pending,
+            z_overrides: setup.z_overrides,
             ..Default::default()
         };
         // Reconcile against the exact restored source identities, then regenerate all derived values.
@@ -652,6 +675,15 @@ impl CamAnalysis {
                 next.pending_arrangements.push(format!(
                     "断面 #{:08X} 的成员或闭合状态已改变，请重新指定断面及配对",
                     section.unit_id.0
+                ));
+            }
+        }
+        for (id, height) in &self.z_overrides {
+            if valid(*id) {
+                next.z_overrides.insert(*id, *height);
+            } else {
+                next.pending_arrangements.push(format!(
+                    "单元 #{:08X} 的 Z 修正覆盖已失效（原值 {:.3} mm），请核对新单元", id.0, height
                 ));
             }
         }

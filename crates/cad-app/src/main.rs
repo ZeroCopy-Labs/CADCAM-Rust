@@ -46,6 +46,7 @@ mod cad_workspace;
 mod cam;
 mod cam_analysis;
 mod cam_fly;
+mod cam_parameters;
 mod cam_sync;
 mod cam_trajectory;
 mod cam_transfer;
@@ -109,6 +110,7 @@ struct ViewerState {
     trajectory: Option<cam_trajectory::MachineTrajectory>,
     trajectory_view: cam_view::TrajectoryView,
     cam_workspace: cam_workspace::Workspace,
+    cam_parameters: cam_parameters::Controls,
     gcode_profile: gcode::GCodeProfile,
     gcode_settings_message: String,
     gcode_settings_error: bool,
@@ -289,6 +291,7 @@ struct UiState {
 fn main() {
     let initial_path = env::args().nth(1).unwrap_or_default();
     let gcode_path = gcode_config_path();
+    let (profile, config_message) = gcode::GCodeProfile::load_or_create(&gcode_path);
     let mut state = ViewerState {
         recent: load_recent(),
         transfer_example: TransferExample {
@@ -296,10 +299,13 @@ fn main() {
             delta_a: 90.0,
             ..Default::default()
         },
-        gcode_profile: gcode::GCodeProfile::load_or_create(&gcode_path),
+        gcode_profile: profile,
         command_open: true,
         ..Default::default()
     };
+    if let Some(message) = config_message {
+        push_message(&mut state, message);
+    }
     match cam_workspace::DisplaySettings::load() {
         Ok(display) => state.cam_workspace.display = display,
         Err(error) => push_message(&mut state, error),
@@ -434,6 +440,7 @@ fn cad_command_input_suspended(state: &ViewerState) -> bool {
         || state.trajectory_view.open
         || state.cad_workspace.drafting_menu_open
         || state.cam_workspace.menu_open
+        || state.cam_parameters.blocking()
 }
 
 fn cad_command_submission(state: &ViewerState, raw: &str) -> String {
@@ -1263,6 +1270,7 @@ fn selection_input(
     let context = contexts.ctx_mut()?;
     let ui_active = ui_state.pointer_over_ui
         || state.cam_workspace.menu_open
+        || state.cam_parameters.blocking()
         || context.egui_wants_pointer_input()
         || context.egui_is_using_pointer();
     if ui_active {
@@ -2608,6 +2616,7 @@ fn drawing_ui(
 ) -> Result {
     let (view_camera, view_transform) = view_camera.into_inner();
     let context = contexts.ctx_mut()?;
+    cam_parameters::maintain(&mut state);
     let drafting_menu_was_open = state.cad_workspace.drafting_menu_open;
     let cam_display_menu_was_open = state.cam_workspace.menu_open;
     let pointer_was_over_ui = ui_state.pointer_over_ui;
@@ -3931,6 +3940,14 @@ fn drawing_ui(
                             );
                             ui.separator();
 
+                            {
+                                let ViewerState { cam_parameters, analysis, gcode_profile, .. } = &mut *state;
+                                cam_parameters.properties(
+                                    ui, &selection.cam_selected, analysis,
+                                    gcode_profile.machining_z_offset,
+                                );
+                            }
+
                             let selected_units: Vec<&cam::MachiningUnit> = state
                                 .cam
                                 .units
@@ -4393,6 +4410,18 @@ fn drawing_ui(
             }
         }
     }
+    if space.mode == SpaceMode::Cam
+        && !state.gcode_settings_open
+        && !state.file_ui.report_open
+        && !state.performance.open
+        && !state.trajectory_view.open
+    {
+        cam_parameters::ui(
+            &mut state, &mut selection, context, canvas_rect, view_camera, view_transform,
+        );
+    } else {
+        state.cam_parameters.dismiss();
+    }
     cad_file::import_report_ui(context, &mut state);
     if !state.gcode_settings_open && !state.file_ui.report_open {
         state.performance.ui(context);
@@ -4502,6 +4531,7 @@ fn drawing_ui(
         || state.file_ui.report_open
         || drafting_menu_was_open
         || cam_display_menu_was_open
+        || state.cam_parameters.blocking()
         || state.cam_workspace.menu_open
         || state.cad_workspace.drafting_menu_open
         || state.cad_workspace.context.is_some()
@@ -5406,9 +5436,9 @@ fn gcode_planning_tab(ui: &mut egui::Ui, profile: &mut gcode::GCodeProfile) {
                     "附加到几何姿态的 A 角偏移，按 360° 周期解释",
                 ),
                 (
-                    "加工面 Z 修正",
+                    "默认 Z 修正",
                     &mut profile.machining_z_offset,
-                    "调整加工高度；启用壁厚补偿时纳入内壁投影统一求 X，其余跨区位单元采用 Z/X 联动",
+                    "非负毫米数；加工单元仅执行机床 Z += H，单元覆盖值优先，不改变 X/Y/A",
                 ),
                 (
                     "方管壁厚",
@@ -5417,7 +5447,12 @@ fn gcode_planning_tab(ui: &mut egui::Ui, profile: &mut gcode::GCodeProfile) {
                 ),
             ] {
                 ui.label(label).on_hover_text(hint);
-                ui.add_sized([field_width, 32.0], egui::DragValue::new(value).speed(0.1))
+                let range = if label == "默认 Z 修正" {
+                    0.0..=f64::INFINITY
+                } else {
+                    f64::NEG_INFINITY..=f64::INFINITY
+                };
+                ui.add_sized([field_width, 32.0], egui::DragValue::new(value).speed(0.1).range(range))
                     .on_hover_text(hint);
                 ui.end_row();
             }
@@ -5433,7 +5468,7 @@ fn gcode_planning_tab(ui: &mut egui::Ui, profile: &mut gcode::GCodeProfile) {
             ui.label("成品端面壁厚补偿")
                 .on_hover_text("仅补偿已配对的左右端面，修边断面不补偿；刀头轨迹允许弯折或不共面");
             ui.checkbox(&mut profile.end_cut_correction, "启用（左 +X / 右 −X）")
-                .on_hover_text("从含 Z 偏移的刀头姿态求内壁作用位置，一次性修正 X");
+                .on_hover_text("从未加 Z 修正的基础姿态求内壁作用位置，独立修正 X");
             ui.end_row();
         });
 }
@@ -5469,18 +5504,19 @@ fn gcode_config_action(
             } else {
                 config_path.clone()
             };
-            let profile = gcode::GCodeProfile::load(&path)
+            let (profile, migrated) = gcode::GCodeProfile::load(&path)
                 .map_err(|error| format!("加载配置失败，当前配置已保留：{error}"))?;
             state.gcode_profile = profile;
+            if migrated {
+                push_message(state, "旧负 Z 修正已归零，原配置文件未改写；请主动保存确认");
+            }
             rebuild_state_trajectory(state);
-            if matches!(action, GCodeConfigAction::Import) {
-                format!(
-                    "已导入配置，正在后台重算：{}；点击保存以供下次启动使用",
-                    path.display()
-                )
+            let message = if matches!(action, GCodeConfigAction::Import) {
+                format!("已导入配置，正在后台重算：{}；点击保存以供下次启动使用", path.display())
             } else {
                 "已重新加载配置，正在后台重算".to_string()
-            }
+            };
+            if migrated { format!("{message}；旧负 Z 修正已归零，原文件未改写") } else { message }
         }
         GCodeConfigAction::Export | GCodeConfigAction::Save => {
             let path = if matches!(action, GCodeConfigAction::Export) {
