@@ -362,22 +362,50 @@ impl Workspace {
                     .map(|p| p - start)
                     .find(|d| d.length() > 2.0);
                 if let Some(d) = direction {
-                    painter.arrow(
-                        start,
-                        d.normalized() * 18.0,
-                        egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 170, 64)),
-                    );
+                    let red = egui::Color32::from_rgb(255, 64, 64);
+                    let direction = d.normalized();
+                    let tip = start + direction * 27.0;
+                    let perpendicular = egui::vec2(-direction.y, direction.x);
+                    let stroke = egui::Stroke::new(3.0, red);
+                    painter.circle_filled(start, 4.5, red);
+                    painter.line_segment([start, tip], stroke);
+                    for side in [-1.0, 1.0] {
+                        painter.line_segment(
+                            [tip, tip - direction * 10.5 + perpendicular * (6.75 * side)],
+                            stroke,
+                        );
+                    }
                 }
             }
         }
+        if !self.display.unit_numbers && !self.display.section_numbers {
+            return;
+        }
+        let orders: BTreeMap<_, _> = analysis
+            .plan
+            .groups
+            .iter()
+            .flat_map(|g| &g.units)
+            .filter(|_| self.display.unit_numbers && self.display.section_numbers)
+            .map(|u| (u.unit_id, u.order))
+            .collect();
         if self.display.unit_numbers {
             for unit in analysis.plan.groups.iter().flat_map(|g| &g.units) {
+                if self.display.section_numbers && unit.machining_cut {
+                    continue;
+                }
                 let center = self
                     .centers
                     .get(&unit.unit_id)
                     .copied()
                     .or_else(|| super::unit_center(source, cam, unit.unit_id));
                 if let Some(p) = center.and_then(screen) {
+                    let color = if unit.machining_cut {
+                        egui::Color32::from_rgb(255, 214, 80)
+                    } else {
+                        egui::Color32::from_rgb(64, 146, 255)
+                    };
+                    painter.circle_filled(p, if unit.machining_cut { 3.0 } else { 2.5 }, color);
                     label(
                         &painter,
                         p + egui::vec2(7.0, 0.0),
@@ -395,16 +423,39 @@ impl Workspace {
                     .copied()
                     .or_else(|| super::unit_center(source, cam, section.unit_id));
                 if let Some(p) = center.and_then(screen) {
-                    label(
-                        &painter,
-                        p + egui::vec2(-70.0, -16.0),
-                        &format!(
-                            "#{} {}",
-                            i + 1,
-                            analysis.end_cut_side(section.unit_id).label()
-                        ),
-                        egui::Color32::from_rgb(255, 214, 80),
-                    );
+                    painter.circle_filled(p, 3.0, egui::Color32::from_rgb(255, 214, 80));
+                    let number = i + 1;
+                    let tag = match analysis.end_cut_side(section.unit_id) {
+                        crate::cam_analysis::EndCutSide::Left => format!("#<{number}"),
+                        crate::cam_analysis::EndCutSide::Right => format!("#{number}>"),
+                        crate::cam_analysis::EndCutSide::Section => format!("#{number}"),
+                    };
+                    let order = self
+                        .display
+                        .unit_numbers
+                        .then(|| orders.get(&section.unit_id))
+                        .flatten();
+                    let text =
+                        order.map_or_else(|| tag.clone(), |order| format!("{tag}   {order}"));
+                    let anchor = p + egui::vec2(7.0, 0.0);
+                    label(&painter, anchor, &text, egui::Color32::WHITE);
+                    if order.is_some() {
+                        let prefix = painter.layout_no_wrap(
+                            format!("{tag} "),
+                            egui::FontId::monospace(12.0),
+                            egui::Color32::WHITE,
+                        );
+                        let space = painter.layout_no_wrap(
+                            " ".into(),
+                            egui::FontId::monospace(12.0),
+                            egui::Color32::WHITE,
+                        );
+                        painter.circle_filled(
+                            anchor + egui::vec2(prefix.size().x + space.size().x * 0.5, 0.0),
+                            2.8,
+                            egui::Color32::from_rgb(255, 170, 64),
+                        );
+                    }
                 }
             }
         }
@@ -466,6 +517,7 @@ impl Workspace {
 
 fn label(painter: &egui::Painter, p: egui::Pos2, text: &str, color: egui::Color32) {
     let galley = painter.layout_no_wrap(text.into(), egui::FontId::monospace(12.0), color);
+    let p = p - egui::vec2(0.0, galley.size().y * 0.5);
     let rect = egui::Rect::from_min_size(
         p - egui::vec2(3.0, 2.0),
         galley.size() + egui::vec2(6.0, 4.0),

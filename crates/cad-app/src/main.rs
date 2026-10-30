@@ -205,6 +205,10 @@ struct DashedAxisGizmos;
 #[derive(Default, Reflect, GizmoConfigGroup)]
 struct SelectedGizmos;
 
+/// Fine translucent CAM rapid moves, independent from selection highlighting.
+#[derive(Default, Reflect, GizmoConfigGroup)]
+struct CamRapidGizmos;
+
 #[derive(Default, Reflect, GizmoConfigGroup)]
 struct MajorGridGizmos;
 
@@ -368,6 +372,7 @@ fn main() {
         .insert_resource(UiState::default())
         .init_gizmo_group::<DashedAxisGizmos>()
         .init_gizmo_group::<SelectedGizmos>()
+        .init_gizmo_group::<CamRapidGizmos>()
         .init_gizmo_group::<MajorGridGizmos>()
         .init_gizmo_group::<MinorGridGizmos>()
         .add_systems(Startup, (setup_camera, configure_gizmos, cam_toolhead::setup))
@@ -439,6 +444,8 @@ fn configure_gizmos(mut store: ResMut<GizmoConfigStore>) {
 
     let (selected, _) = store.config_mut::<SelectedGizmos>();
     selected.line.width = 3.5;
+    let (rapid, _) = store.config_mut::<CamRapidGizmos>();
+    rapid.line.width = 1.0;
 }
 
 fn push_message(state: &mut ViewerState, message: impl Into<String>) {
@@ -1053,6 +1060,7 @@ fn draw_scene(
     space: Res<SpaceState>,
     mut gizmos: Gizmos,
     mut selected_gizmos: Gizmos<SelectedGizmos>,
+    mut rapid_gizmos: Gizmos<CamRapidGizmos>,
     mut negative_axes: Gizmos<DashedAxisGizmos>,
     mut major_grid: Gizmos<MajorGridGizmos>,
     mut minor_grid: Gizmos<MinorGridGizmos>,
@@ -1216,6 +1224,7 @@ fn draw_scene(
         } = &mut *state;
         trajectory_view.draw_overlay(
             &mut selected_gizmos,
+            &mut rapid_gizmos,
             *view,
             trajectory.as_ref(),
             program.as_deref(),

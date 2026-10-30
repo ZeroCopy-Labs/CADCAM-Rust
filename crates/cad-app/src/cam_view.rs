@@ -374,6 +374,7 @@ impl TrajectoryView {
     pub fn draw_overlay(
         &mut self,
         gizmos: &mut Gizmos<super::SelectedGizmos>,
+        rapid_gizmos: &mut Gizmos<super::CamRapidGizmos>,
         frame: super::cad_view::ViewFrame,
         trajectory: Option<&MachineTrajectory>,
         program: Option<&crate::gcode_program::Program>,
@@ -397,12 +398,16 @@ impl TrajectoryView {
             } else if s.fly {
                 Color::srgb(0.75, 0.38, 1.0)
             } else {
-                Color::srgb(0.15, 0.65, 1.0)
+                Color::srgba(0.15, 0.65, 1.0, 0.4)
             };
             let a = frame.point(workpiece(s.a, s.angles[0], center));
             let b = frame.point(workpiece(s.b, s.angles[1], center));
             if a.is_finite() && b.is_finite() {
-                gizmos.line(a, b, color);
+                if !s.cutting && !s.fly && self.code_line() != Some(s.movement) {
+                    rapid_gizmos.line(a, b, color);
+                } else {
+                    gizmos.line(a, b, color);
+                }
             }
         }
         let Some(pose) = self.current_pose() else {
