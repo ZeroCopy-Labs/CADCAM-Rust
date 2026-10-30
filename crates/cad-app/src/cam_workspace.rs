@@ -155,6 +155,7 @@ pub fn prepare(state: &mut ViewerState) {
             .collect();
         let mut bounds: BTreeMap<UnitId, ([f64; 3], [f64; 3])> = BTreeMap::new();
         let mut previous_cut = false;
+        let mut previous_range = None;
         for segment in state.trajectory_view.segments() {
             let owner = segment.order.and_then(|order| units.get(&order));
             let Some(&(unit, entity_id)) = owner.filter(|_| segment.cutting) else {
@@ -176,11 +177,12 @@ pub fn prepare(state: &mut ViewerState) {
                     bound.1[i] = bound.1[i].max(p[i]);
                 }
             }
-            if let Some(path) =
-                workspace.corrected.paths.last_mut().filter(|p| {
-                    previous_cut && p.entity_id == entity_id && p.points.last() == Some(&a)
-                })
-            {
+            if let Some(path) = workspace.corrected.paths.last_mut().filter(|p| {
+                previous_cut
+                    && previous_range == Some(segment.range)
+                    && p.entity_id == entity_id
+                    && p.points.last() == Some(&a)
+            }) {
                 path.points.push(b);
             } else {
                 workspace.corrected.paths.push(DisplayPath {
@@ -191,6 +193,7 @@ pub fn prepare(state: &mut ViewerState) {
                 });
             }
             previous_cut = true;
+            previous_range = Some(segment.range);
         }
         workspace.centers = bounds
             .into_iter()

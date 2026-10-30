@@ -47,6 +47,7 @@ mod cam;
 mod cam_analysis;
 mod cam_fly;
 mod cam_parameters;
+mod cam_rect;
 mod cam_sync;
 mod cam_trajectory;
 mod cam_transfer;
@@ -2430,7 +2431,8 @@ fn cam_analysis_ui(
                     .default_open(false)
                     .show(ui, |ui| {
                         ui.label(format!("加工单元：{}", trajectory.unit_count));
-                        ui.label(format!("飞扫孔：{} · 飞扫加工段：{}", trajectory.fly_unit_count, trajectory.fly_pass_count));
+                        ui.label(format!("飞扫单元：{} · 飞扫加工段：{}", trajectory.fly_unit_count, trajectory.fly_pass_count));
+                        ui.label(format!("矩形三段：{} 批 / {} 单元", trajectory.rectangle_batch_count, trajectory.rectangle_unit_count));
                         ui.label(format!("运动段：{}", trajectory.moves.len()));
                         ui.label(format!("切削段：{}", trajectory.cutting_move_count));
                         ui.label(format!("旋转安全 Z：{:.3}", trajectory.safe_z));
@@ -3963,6 +3965,12 @@ fn drawing_ui(
                                 ui.label(format!("已选择 {} 个加工单元", selected_units.len()));
                                 ui.separator();
                                 if selected_units.len() == 1 {
+                                    if state.derived.trajectory_current() {
+                                        if let Some(strategy) = state.trajectory.as_ref()
+                                            .and_then(|t| t.unit_strategy(selected_units[0].id)) {
+                                            ui.label(format!("实际工艺：{strategy}"));
+                                        }
+                                    } else { ui.label("实际工艺：待重算"); }
                                     let zone_profile =
                                         state.analysis.zone_profiles.get(&selected_units[0].id);
                                     let section_index =
@@ -5355,6 +5363,11 @@ fn gcode_safety_tab(ui: &mut egui::Ui, state: &mut ViewerState) {
                     .on_hover_text(
                         "同区位成排闭合孔，去程切一侧、返程切另一侧；断面、跨区位及非单向轮廓沿用普通加工",
                     );
+                ui.checkbox(&mut profile.fly.rectangular_enabled, "矩形三段飞扫：区内不抬刀")
+                    .on_hover_text("同一成品组的纯矩形平面区位，去程切一侧、返程切平行侧、最后蛇形切剩余两侧；不同方向或有效 Z 修正分别成批");
+                if profile.fly.rectangular_enabled {
+                    ui.small("矩形批内关光直连，三路内部和之间不检查最小抬落高度；进出批次仍正常转移。混合形状区位按通用飞扫开关或普通加工处理。");
+                }
                 egui::Grid::new("gcode_fly_options")
                     .num_columns(2)
                     .show(ui, |ui| {
@@ -5363,21 +5376,21 @@ fn gcode_safety_tab(ui: &mut egui::Ui, state: &mut ViewerState) {
                             "孔列对齐容差",
                             &mut profile.fly.row_tolerance,
                             0.1,
-                            "同排孔横向中心允许的差值，单位 mm",
+                            "仅通用往返飞扫：同排孔横向中心允许的差值，单位 mm",
                         );
                         gcode_number_row(
                             ui,
                             "最大孔间距",
                             &mut profile.fly.max_gap,
                             1.0,
-                            "超过此 X 间距分为不同飞扫批次，单位 mm",
+                            "仅通用往返飞扫：超过此 X 间距分批，单位 mm；矩形三段不按此距离拆分",
                         );
                         gcode_number_row(
                             ui,
                             "关光连接公差",
                             &mut profile.fly.link_tolerance,
                             0.01,
-                            "孔间切向连接在工件坐标中的离散弦差，单位 mm",
+                            "仅通用往返飞扫：切向连接在工件坐标中的离散弦差，单位 mm；矩形使用直连",
                         );
                     });
                 ui.small("孔间关光，以切削运动代码输出离散线段；开关光复用单元开始/结束。实际连续运动取决于控制器和所配指令，进给由自定义代码设置。配置过切时沿用普通加工。");

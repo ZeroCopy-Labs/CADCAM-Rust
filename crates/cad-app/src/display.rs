@@ -43,6 +43,8 @@ pub struct DisplayLayer {
 #[derive(Clone, Debug)]
 pub struct DisplayEntity {
     pub id: u32,
+    /// Native geometry contains only straight segments, independent of display sampling.
+    pub line_only: bool,
     pub kind: &'static str,
     pub visible: bool,
     pub locked: bool,
@@ -168,6 +170,9 @@ pub fn build_display(document: &DrawingDocument) -> DisplayData {
         };
         entities.push(DisplayEntity {
             id: entity.id.0,
+            line_only: matches!(&entity.geometry, Geometry::Line(_))
+                || matches!(&entity.geometry, Geometry::Polyline(p)
+                    if p.segments.iter().all(|s| matches!(s, PolylineSegment::Line { .. }))),
             visible: entity.visible && document.layer(entity.layer_id).is_none_or(|l| l.visible),
             locked: document.layer(entity.layer_id).is_some_and(|l| l.locked),
             kind: entity.geometry.kind(),

@@ -676,6 +676,10 @@ mod tests {
                 },
             ],
             unit_ranges: vec![TrajectoryUnitRange {
+                unit_id: crate::cam::UnitId(1),
+                zone: crate::cam_analysis::TubeZone::TopFace,
+                group_id: 0,
+                fly: None,
                 order: 1,
                 start: 0,
                 end: 2,
@@ -686,6 +690,8 @@ mod tests {
             unit_count: 1,
             fly_unit_count: 0,
             fly_pass_count: 0,
+            rectangle_unit_count: 0,
+            rectangle_batch_count: 0,
             a_min: 0.0,
             a_max: 0.0,
         };

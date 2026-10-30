@@ -165,6 +165,10 @@ pub struct MachineMove {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrajectoryUnitRange {
+    pub unit_id: crate::cam::UnitId,
+    pub zone: TubeZone,
+    pub group_id: u32,
+    pub fly: Option<crate::cam_fly::FlyPass>,
     pub order: u32,
     pub start: usize,
     pub end: usize,
@@ -188,8 +192,38 @@ pub struct MachineTrajectory {
     pub unit_count: usize,
     pub fly_unit_count: usize,
     pub fly_pass_count: usize,
+    pub rectangle_unit_count: usize,
+    pub rectangle_batch_count: usize,
     pub a_min: f64,
     pub a_max: f64,
+}
+
+impl MachineTrajectory {
+    pub fn unit_strategy(&self, unit: crate::cam::UnitId) -> Option<&'static str> {
+        self.unit_ranges
+            .iter()
+            .find(|r| r.unit_id == unit)
+            .map(|r| match r.fly {
+                Some(pass) if pass.stage.rectangular() => "矩形三段飞扫",
+                Some(_) => "通用往返飞扫",
+                None => "普通加工",
+            })
+    }
+}
+
+impl TrajectoryUnitRange {
+    pub fn process_label(&self) -> String {
+        match self.fly {
+            Some(pass) => format!(
+                "{} · 组 {} 批 {}{}",
+                pass.stage.label(),
+                self.group_id + 1,
+                pass.batch + 1,
+                pass.edge.map_or(String::new(), |e| format!(" · 边 {e}"))
+            ),
+            None => "普通加工".into(),
+        }
+    }
 }
 
 /// Build a deterministic four-axis preview from the current CAM plan.
@@ -295,6 +329,8 @@ pub fn build_trajectory(
     let mut processed = BTreeSet::new();
     let mut fly_units = BTreeSet::new();
     let mut fly_pass_count = 0;
+    let mut rectangle_units = BTreeSet::new();
+    let mut rectangle_batches = BTreeSet::new();
     let mut previous_end = config.initial_position;
     let mut previous_surface: Option<(TubeZone, f64)> = None;
     let mut corrected_sections = BTreeMap::new();
@@ -340,7 +376,7 @@ pub fn build_trajectory(
             if path.len() < 2 {
                 continue;
             }
-            let closed = !operation.flying
+            let closed = operation.fly.is_none()
                 && cam
                     .unit(unit.unit_id)
                     .map(|machining_unit| machining_unit.closed)
@@ -384,7 +420,12 @@ pub fn build_trajectory(
                     .map(|point| section_point_pose(*point, section))
                     .collect()
             } else {
-                let mode = pose_mode(unit, analysis, section, cam);
+                let mode = if operation.fly.is_some_and(|p| p.stage.rectangular()) {
+                    // Rectangle recognition guarantees a planar face: keep one mapping for all links/edges.
+                    PoseMode::Rotating
+                } else {
+                    pose_mode(unit, analysis, section, cam)
+                };
                 path.iter()
                     .map(|point| {
                         let angle = if mode == PoseMode::Radial {
@@ -528,7 +569,7 @@ pub fn build_trajectory(
                 ));
             }
             if let Some(arc) = arc_cut_info(display, cam, unit, &poses, center_y, center_z, height)
-                .filter(|_| !operation.flying)
+                .filter(|_| operation.fly.is_none())
             {
                 if arc.full_circle && poses.len() >= 4 {
                     let mid = poses[arc.mid_index];
@@ -591,6 +632,10 @@ pub fn build_trajectory(
                 }
             }
             unit_ranges.push(TrajectoryUnitRange {
+                unit_id: unit.unit_id,
+                zone: unit.zone,
+                group_id: group.group_id,
+                fly: operation.fly,
                 order: unit.order,
                 start: start_index,
                 end: moves.len(),
@@ -601,9 +646,13 @@ pub fn build_trajectory(
             if processed.insert(unit.unit_id) {
                 unit_count += 1;
             }
-            if operation.flying {
+            if operation.fly.is_some() {
                 fly_units.insert(unit.unit_id);
                 fly_pass_count += 1;
+            }
+            if let Some(pass) = operation.fly.filter(|p| p.stage.rectangular()) {
+                rectangle_units.insert(unit.unit_id);
+                rectangle_batches.insert((group.group_id, pass.batch));
             }
         }
     }
@@ -673,6 +722,8 @@ pub fn build_trajectory(
         unit_count,
         fly_unit_count: fly_units.len(),
         fly_pass_count,
+        rectangle_unit_count: rectangle_units.len(),
+        rectangle_batch_count: rectangle_batches.len(),
         a_min: if a_min.is_finite() { a_min } else { 0.0 },
         a_max: if a_max.is_finite() { a_max } else { 0.0 },
     }
@@ -1059,6 +1110,10 @@ fn build_without_tube_section(
                 cutting_move_count += 1;
             }
             unit_ranges.push(TrajectoryUnitRange {
+                unit_id: unit.unit_id,
+                zone: unit.zone,
+                group_id: group.group_id,
+                fly: None,
                 order: unit.order,
                 start: start_index,
                 end: moves.len(),
@@ -1107,6 +1162,8 @@ fn build_without_tube_section(
         unit_count,
         fly_unit_count: 0,
         fly_pass_count: 0,
+        rectangle_unit_count: 0,
+        rectangle_batch_count: 0,
         a_min: if a_min.is_finite() { a_min } else { 0.0 },
         a_max: if a_max.is_finite() { a_max } else { 0.0 },
     }

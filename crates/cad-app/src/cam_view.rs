@@ -18,6 +18,7 @@ pub(crate) struct Segment {
     fly: bool,
     pub angles: [f64; 2],
     pub order: Option<u32>,
+    pub range: usize,
 }
 
 pub struct TrajectoryView {
@@ -153,12 +154,10 @@ impl TrajectoryView {
             );
         });
         let m = t.moves[self.index];
-        let order = t
-            .unit_ranges
-            .iter()
-            .find(|r| self.index >= r.start && self.index < r.end)
-            .map(|r| r.order);
-        ui.small(format!("{} · 编号 {} · X {:.3} Y {:.3} Z {:.3} A {:.3}° · 飞扫 {} 孔 / {} 加工段 · 主画布为工件相对刀路；播放不代表实际加工时间",
+        let range = t.unit_ranges.iter().find(|r| self.index >= r.start && self.index < r.end);
+        let order = range.map(|r| r.order);
+        ui.small(range.map_or("进出场".into(), |r| format!("{} · {}", r.zone.label(), r.process_label())));
+        ui.small(format!("{} · 编号 {} · X {:.3} Y {:.3} Z {:.3} A {:.3}° · 飞扫 {} 单元 / {} 加工段 · 主画布为工件相对刀路；播放不代表实际加工时间",
         movement_label(m.kind), order.map_or("—".into(), |n| n.to_string()), m.pose.x,m.pose.y,m.pose.z,m.pose.a,t.fly_unit_count,t.fly_pass_count));
         rebuild
     }
@@ -294,6 +293,7 @@ impl TrajectoryView {
             let pose = movement.pose;
             let range = trajectory.unit_ranges.iter().find(|r| self.index >= r.start && self.index < r.end);
             let unit = range.and_then(|r| analysis.plan.groups.iter().flat_map(|g| &g.units).find(|u| u.order == r.order));
+            if let Some(range) = range { ui.small(range.process_label()); }
             ui.label(format!("点 {} / {} · {} · X {:.4}  Y {:.4}  Z {:.4}  A {:.4}°",
                 self.index, trajectory.moves.len()-1, movement_label(movement.kind),
                 pose.x, pose.y, pose.z, pose.a));
@@ -423,10 +423,8 @@ fn plot_segments(trajectory: &MachineTrajectory) -> Vec<Segment> {
         let angle_steps = ((pair[1].pose.a - pair[0].pose.a).abs() / 2.0).ceil();
         let arc_steps = arc.map_or(1.0, |a| (a.6.abs() / 2.0_f64.to_radians()).ceil());
         let steps = angle_steps.max(arc_steps).clamp(1.0, 4096.0) as usize;
-        let order = trajectory
-            .unit_ranges
-            .get(trajectory.unit_ranges.partition_point(|r| r.end <= i + 1))
-            .map(|r| r.order);
+        let range = trajectory.unit_ranges.partition_point(|r| r.end <= i + 1);
+        let order = trajectory.unit_ranges.get(range).map(|r| r.order);
         let mut previous = start;
         let mut previous_angle = pair[0].pose.a;
         for j in 1..=steps {
@@ -449,6 +447,7 @@ fn plot_segments(trajectory: &MachineTrajectory) -> Vec<Segment> {
                 fly: kind == MachineMoveKind::FlyTransfer,
                 angles: [previous_angle, angle],
                 order,
+                range,
             });
             previous = p;
             previous_angle = angle;

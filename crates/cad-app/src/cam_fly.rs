@@ -5,6 +5,7 @@ use crate::{
     display::DisplayData,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 type Point = [f64; 3];
 
@@ -12,6 +13,7 @@ type Point = [f64; 3];
 #[serde(default)]
 pub struct FlyConfig {
     pub enabled: bool,
+    pub rectangular_enabled: bool,
     pub row_tolerance: f64,
     pub max_gap: f64,
     pub link_tolerance: f64,
@@ -20,6 +22,7 @@ impl Default for FlyConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            rectangular_enabled: false,
             row_tolerance: 0.5,
             max_gap: 100.0,
             link_tolerance: 0.02,
@@ -39,19 +42,56 @@ impl FlyConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlyStage {
+    ContourOut,
+    ContourReturn,
+    ContourTurn,
+    RectangleOut,
+    RectangleReturn,
+    RectangleSnake,
+}
+
+impl FlyStage {
+    pub fn rectangular(self) -> bool {
+        matches!(
+            self,
+            Self::RectangleOut | Self::RectangleReturn | Self::RectangleSnake
+        )
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ContourOut => "通用飞扫·去程",
+            Self::ContourReturn => "通用飞扫·返程",
+            Self::ContourTurn => "通用飞扫·末孔转向",
+            Self::RectangleOut => "矩形第 1 路·去程",
+            Self::RectangleReturn => "矩形第 2 路·返程",
+            Self::RectangleSnake => "矩形第 3 路·蛇形",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlyPass {
+    pub batch: u32,
+    pub stage: FlyStage,
+    pub edge: Option<u8>,
+}
+
 pub struct Operation {
     pub unit: PlanUnit,
     pub path: Option<Vec<Point>>,
     /// Prefix includes the previous endpoint and the next cutting start.
     pub gap_points: usize,
-    pub flying: bool,
+    pub fly: Option<FlyPass>,
 }
 fn ordinary(unit: &PlanUnit) -> Operation {
     Operation {
         unit: unit.clone(),
         path: None,
         gap_points: 0,
-        flying: false,
+        fly: None,
     }
 }
 struct Hole {
@@ -157,6 +197,84 @@ pub fn operations(
     analysis: &crate::cam_analysis::CamAnalysis,
     default_z: f64,
 ) -> Vec<Operation> {
+    let mut serial = 0;
+    if !config.rectangular_enabled || overcut > 1e-9 {
+        return contour_operations(
+            group,
+            display,
+            cam,
+            config,
+            overcut,
+            analysis,
+            default_z,
+            &mut serial,
+        );
+    }
+    let rectangles = crate::cam_rect::eligible(group, display, cam);
+    let mut output = Vec::new();
+    let mut processed = BTreeSet::new();
+    let mut pending = PlanGroup {
+        group_id: group.group_id,
+        x_start: group.x_start,
+        x_end: group.x_end,
+        units: Vec::new(),
+    };
+    for (i, unit) in group.units.iter().enumerate() {
+        if processed.contains(&unit.unit_id) {
+            continue;
+        }
+        if rectangles.contains_key(&unit.unit_id) {
+            output.extend(contour_operations(
+                &pending,
+                display,
+                cam,
+                config,
+                overcut,
+                analysis,
+                default_z,
+                &mut serial,
+            ));
+            pending.units.clear();
+            let batch = group.units[i..]
+                .iter()
+                .take_while(|u| !u.machining_cut)
+                .filter(|u| u.zone == unit.zone && !processed.contains(&u.unit_id))
+                .filter_map(|u| rectangles.get(&u.unit_id))
+                .collect::<Vec<_>>();
+            processed.extend(batch.iter().map(|r| r.unit.unit_id));
+            output.extend(crate::cam_rect::operations(
+                &batch,
+                analysis,
+                default_z,
+                &mut serial,
+            ));
+        } else {
+            pending.units.push(unit.clone());
+        }
+    }
+    output.extend(contour_operations(
+        &pending,
+        display,
+        cam,
+        config,
+        overcut,
+        analysis,
+        default_z,
+        &mut serial,
+    ));
+    output
+}
+
+fn contour_operations(
+    group: &PlanGroup,
+    display: &DisplayData,
+    cam: &CamModel,
+    config: FlyConfig,
+    overcut: f64,
+    analysis: &crate::cam_analysis::CamAnalysis,
+    default_z: f64,
+    serial: &mut u32,
+) -> Vec<Operation> {
     if !config.enabled || overcut > 1e-9 {
         return group.units.iter().map(ordinary).collect();
     }
@@ -220,28 +338,30 @@ pub fn operations(
                     if let Some(previous) = batch.last() {
                         let gap = h.forward[0][0] - previous.forward.last().unwrap()[0];
                         if gap <= 1e-6 || gap > config.max_gap {
-                            emit(&mut output, &batch, config);
+                            emit(&mut output, &batch, config, serial);
                             batch.clear();
                         }
                     }
                     batch.push(h);
                 }
-                emit(&mut output, &batch, config);
+                emit(&mut output, &batch, config, serial);
             }
         }
-        if output[output_start..].iter().all(|op| !op.flying) {
+        if output[output_start..].iter().all(|op| op.fly.is_none()) {
             output.truncate(output_start);
             output.extend(group.units[input_start..i].iter().map(ordinary));
         }
     }
     output
 }
-fn emit(output: &mut Vec<Operation>, batch: &[Hole], config: FlyConfig) {
+fn emit(output: &mut Vec<Operation>, batch: &[Hole], config: FlyConfig, serial: &mut u32) {
     if batch.len() < 2 {
         output.extend(batch.iter().map(|h| ordinary(&h.unit)));
         return;
     }
     let mut previous: Option<Vec<Point>> = None;
+    let id = *serial;
+    *serial += 1;
     let mut previous_width = 0.0;
     let batch_start = output.len();
     for (h, returning) in batch
@@ -278,7 +398,17 @@ fn emit(output: &mut Vec<Operation>, batch: &[Hole], config: FlyConfig) {
             unit: h.unit.clone(),
             path: Some(path),
             gap_points,
-            flying: true,
+            fly: Some(FlyPass {
+                batch: id,
+                stage: if returning {
+                    FlyStage::ContourReturn
+                } else if h.unit.unit_id == batch.last().unwrap().unit.unit_id {
+                    FlyStage::ContourTurn
+                } else {
+                    FlyStage::ContourOut
+                },
+                edge: None,
+            }),
         });
         previous = Some(cut);
         previous_width = h.width;
