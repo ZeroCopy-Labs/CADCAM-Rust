@@ -435,25 +435,26 @@ impl Workspace {
                         .unit_numbers
                         .then(|| orders.get(&section.unit_id))
                         .flatten();
-                    let text =
-                        order.map_or_else(|| tag.clone(), |order| format!("{tag}   {order}"));
-                    let anchor = p + egui::vec2(7.0, 0.0);
-                    label(&painter, anchor, &text, egui::Color32::WHITE);
-                    if order.is_some() {
-                        let prefix = painter.layout_no_wrap(
-                            format!("{tag} "),
+                    let tag_width = painter
+                        .layout_no_wrap(
+                            tag.clone(),
                             egui::FontId::monospace(12.0),
                             egui::Color32::WHITE,
-                        );
-                        let space = painter.layout_no_wrap(
-                            " ".into(),
-                            egui::FontId::monospace(12.0),
+                        )
+                        .size()
+                        .x;
+                    label(
+                        &painter,
+                        p - egui::vec2(7.0 + tag_width, 0.0),
+                        &tag,
+                        egui::Color32::WHITE,
+                    );
+                    if let Some(order) = order {
+                        label(
+                            &painter,
+                            p + egui::vec2(7.0, 0.0),
+                            &order.to_string(),
                             egui::Color32::WHITE,
-                        );
-                        painter.circle_filled(
-                            anchor + egui::vec2(prefix.size().x + space.size().x * 0.5, 0.0),
-                            2.8,
-                            egui::Color32::from_rgb(255, 170, 64),
                         );
                     }
                 }
