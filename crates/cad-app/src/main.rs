@@ -51,6 +51,7 @@ mod cam_parameters;
 mod cam_rect;
 mod cam_sync;
 mod cam_timeline;
+mod cam_toolhead;
 mod cam_ui;
 mod cam_trajectory;
 mod cam_transfer;
@@ -369,7 +370,7 @@ fn main() {
         .init_gizmo_group::<SelectedGizmos>()
         .init_gizmo_group::<MajorGridGizmos>()
         .init_gizmo_group::<MinorGridGizmos>()
-        .add_systems(Startup, (setup_camera, configure_gizmos))
+        .add_systems(Startup, (setup_camera, configure_gizmos, cam_toolhead::setup))
         .add_systems(
             Update,
             (
@@ -383,6 +384,13 @@ fn main() {
                 cad_file::close_requested,
             )
                 .chain(),
+        )
+        .add_systems(
+            PostUpdate,
+            (update_canvas_viewport, cam_toolhead::update)
+                .after(bevy_egui::EguiPostUpdateSet::EndPass)
+                .before(bevy::camera::CameraUpdateSystems)
+                .before(bevy::transform::TransformSystems::Propagate),
         )
         .add_systems(EguiPrimaryContextPass, drawing_ui)
         .run();
@@ -871,14 +879,24 @@ fn fit_camera(
 fn update_camera(
     mut state: ResMut<ViewerState>,
     rig: Res<CameraRig>,
-    camera: Single<(&mut Transform, &mut Projection, &mut Camera), With<MainCamera>>,
-    window: Single<&Window, With<PrimaryWindow>>,
-    ui: Res<UiState>,
+    camera: Single<(&mut Transform, &mut Projection), With<MainCamera>>,
 ) {
     state.view.origin = rig.target;
     state.view.pixel_size = rig.ortho_scale as f64;
     let eye = rig.direction() * rig.distance;
-    let (mut transform, mut projection, mut camera) = camera.into_inner();
+    let (mut transform, mut projection) = camera.into_inner();
+    *transform = Transform::from_translation(eye).looking_at(Vec3::ZERO, Vec3::Y);
+    if let Projection::Orthographic(orthographic) = &mut *projection {
+        orthographic.scale = rig.ortho_scale;
+    }
+}
+
+// Layout runs in egui's PostUpdate pass. Apply its viewport before camera projection/extraction.
+fn update_canvas_viewport(
+    mut camera: Single<&mut Camera, With<MainCamera>>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    ui: Res<UiState>,
+) {
     if let Some(rect) = ui.canvas_rect {
         let scale = window.scale_factor();
         let size = UVec2::new(window.physical_width(), window.physical_height()).max(UVec2::ONE);
@@ -887,12 +905,13 @@ fn update_camera(
             (rect.min.y.max(0.0) * scale) as u32,
         )
         .min(size - UVec2::ONE);
-        let extent = UVec2::new(
-            (rect.width().max(1.0) * scale) as u32,
-            (rect.height().max(1.0) * scale) as u32,
+        let end = UVec2::new(
+            (rect.max.x.max(0.0) * scale).ceil() as u32,
+            (rect.max.y.max(0.0) * scale).ceil() as u32,
         )
-        .max(UVec2::ONE)
-        .min(size - position);
+        .min(size)
+        .max(position + UVec2::ONE);
+        let extent = end - position;
         let viewport = bevy::camera::Viewport {
             physical_position: position,
             physical_size: extent,
@@ -905,10 +924,6 @@ fn update_camera(
         {
             camera.viewport = Some(viewport);
         }
-    }
-    *transform = Transform::from_translation(eye).looking_at(Vec3::ZERO, Vec3::Y);
-    if let Projection::Orthographic(orthographic) = &mut *projection {
-        orthographic.scale = rig.ortho_scale;
     }
 }
 

@@ -47,28 +47,23 @@ pub fn ui(ui: &mut egui::Ui, state: &mut ViewerState, commands: &mut Vec<Command
     let active = state.trajectory_view.code_line();
     let mut locate = false;
     ui.horizontal(|ui| {
-        ui.label(format!("{} 行", program.lines.len()));
+        ui.label(format!("{} 行", program.lines.len()))
+            .on_hover_text(format!(
+                "{} 行含自定义运动或模态，姿态未解释",
+                program.uninterpreted_count
+            ));
         ui.checkbox(&mut view.follow, "跟随定位");
         locate = ui.small_button("当前行").clicked();
     });
     ui.small("最终导出文本 · 导出时校验 · 列表可横向滚动");
-    if program.uninterpreted_count > 0 {
-        ui.colored_label(
-            egui::Color32::YELLOW,
-            format!(
-                "{} 行待解释；自定义模态可能使后续姿态不可确定",
-                program.uninterpreted_count
-            ),
-        );
-    }
     if let Some(index) = active {
         let line = &program.lines[index];
         ui.label(format!(
             "第 {} 行 · {}",
             index + 1,
             line.origin.block.label()
-        ));
-        ui.small(line.kind.label());
+        ))
+        .on_hover_text(line.kind.label());
         if let Some(range) = line.origin.range.map(|i| program.ranges[i]) {
             ui.small(format!(
                 "编号 {} · {} · {}",
@@ -82,8 +77,6 @@ pub fn ui(ui: &mut egui::Ui, state: &mut ViewerState, commands: &mut Vec<Command
                 "X {:.4} Y {:.4}\nZ {:.4} A {:.4}°",
                 pose.x, pose.y, pose.z, pose.a
             ));
-        } else {
-            ui.weak("当前行无可确定的刀头姿态");
         }
     }
     ui.separator();

@@ -155,7 +155,7 @@ impl TrajectoryView {
         std::mem::take(&mut self.selection_changed).then(|| self.current_unit())
     }
 
-    fn current_pose(&self) -> Option<MachinePose> {
+    pub(crate) fn current_pose(&self) -> Option<MachinePose> {
         self.code_cursor
             .as_ref()
             .and_then(|c| c.position.map(|p| p.to))
@@ -328,11 +328,6 @@ impl TrajectoryView {
                 "X {:.4}  Y {:.4}  Z {:.4}  A {:.4}°",
                 pose.x, pose.y, pose.z, pose.a
             ));
-        } else {
-            ui.colored_label(
-                egui::Color32::YELLOW,
-                "此行无可确定的刀头姿态；自定义运动或模态待解释。",
-            );
         }
     }
 
@@ -378,28 +373,6 @@ impl TrajectoryView {
             for direction in [Vec3::X, Vec3::Y, Vec3::Z] {
                 let d = direction * (frame.pixel_size as f32 * 5.0);
                 gizmos.line(p - d, p + d, Color::srgb(1.0, 0.15, 0.15));
-            }
-        }
-        if display.tool_direction && p.is_finite() {
-            let end = frame.point(workpiece(
-                [pose.x, pose.y, pose.z - frame.pixel_size * 32.0],
-                pose.a,
-                center,
-            ));
-            if end.is_finite() && (end - p).length_squared() > 0.0 {
-                let axis = (end - p).normalize();
-                let side = axis.any_orthonormal_vector();
-                let up = axis.cross(side);
-                let color = Color::srgb(1.0, 0.25, 0.2);
-                gizmos.line(p, end, color);
-                for wing in [side, -side, up, -up] {
-                    gizmos.line(
-                        end,
-                        end - axis * (frame.pixel_size as f32 * 7.0)
-                            + wing * (frame.pixel_size as f32 * 4.0),
-                        color,
-                    );
-                }
             }
         }
         if display.safe_height {
@@ -468,7 +441,7 @@ impl TrajectoryView {
         egui::Window::new("机床轨迹查看").open(&mut open).default_size(egui::vec2(920.0, 680.0))
             .resizable(true).show(context, |ui| {
             ui.label("机床 XYZ 投影视图，A 值单独显示；不将旋转后的刀头坐标叠加到工件 CAD 坐标。");
-            ui.small("蓝：空移 · 紫：飞扫关光连接 · 橙：切削 · 黄：当前段 · 红：当前点。滚轮缩放，拖动平移。");
+            ui.small("蓝：空移 · 紫：飞扫关光连接 · 橙：切削 · 黄：当前段 · 红：加工点与半透明刀头。滚轮缩放，拖动平移。");
             let Some(trajectory) = trajectory.filter(|_| version.is_some()) else {
                 self.version = None;
                 self.segments.clear();
@@ -546,13 +519,15 @@ impl TrajectoryView {
             if display.tool_direction {
                 let d=project([0.0,0.0,-1.0],self.projection);
                 let direction=egui::vec2(d[0] as f32,-d[1] as f32);
+                let fill=egui::Color32::from_rgba_unmultiplied(255,72,40,55);
+                let stroke=egui::Stroke::new(1.0,egui::Color32::from_rgba_unmultiplied(255,95,65,130));
                 if direction.length_sq()>1e-6 {
-                    painter.arrow(head,direction.normalized()*32.0,egui::Stroke::new(2.0,egui::Color32::LIGHT_RED));
+                    let forward=direction.normalized();
+                    let base=head-forward*48.0;
+                    let side=egui::vec2(-forward.y,forward.x)*11.5;
+                    painter.add(egui::Shape::convex_polygon(vec![head,base+side,base-side],fill,stroke));
                 } else {
-                    painter.circle_stroke(head,7.0,egui::Stroke::new(1.5,egui::Color32::LIGHT_RED));
-                    for d in [egui::vec2(4.0,4.0),egui::vec2(4.0,-4.0)] {
-                        painter.line_segment([head-d,head+d],egui::Stroke::new(1.5,egui::Color32::LIGHT_RED));
-                    }
+                    painter.circle(head,11.5,fill,stroke);
                 }
             }
             }

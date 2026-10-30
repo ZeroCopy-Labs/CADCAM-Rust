@@ -62,17 +62,6 @@ fn button(ui: &mut egui::Ui, enabled: bool, icon: &str, text: &str) -> bool {
         .clicked()
 }
 
-fn group(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
-    ui.group(|ui| {
-        ui.vertical(|ui| {
-            ui.set_min_width(132.0);
-            body(ui);
-            ui.separator();
-            ui.weak(title);
-        });
-    });
-}
-
 fn editing_available(state: &ViewerState) -> bool {
     state.drawing.is_some()
         && state.derived.sources_current()
@@ -92,109 +81,44 @@ pub fn ribbon(
     let mut commands = Vec::new();
     let ready = editing_available(state);
     let selected = ready && !selection.cam_selected.is_empty();
-    ui.horizontal(|ui| {
-        ui.strong("加工");
-        ui.weak("CAM 工作区");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .toggle_value(&mut state.cam_workspace.ui.code_open, "G 代码")
-                .changed()
-                && state.cam_workspace.ui.code_open
-            {
-                state.cam_workspace.ui.properties_open = false;
-            }
-            if ui
-                .toggle_value(&mut state.cam_workspace.ui.properties_open, "单元属性")
-                .changed()
-                && state.cam_workspace.ui.properties_open
-            {
-                state.cam_workspace.ui.code_open = false;
-            }
-            ui.toggle_value(&mut state.cam_workspace.ui.tree_open, "加工树");
-        });
-    });
-    let compact = ui.available_width() < 860.0;
-    let mut menus_open = false;
     ui.horizontal_wrapped(|ui| {
-        if compact {
-            menus_open |= ui
-                .menu_button("加工单元", |ui| {
-                    let previous = commands.len();
-                    unit_buttons(ui, state, selection, ready, &mut commands);
-                    if commands.len() != previous {
-                        ui.close();
-                    }
-                })
-                .inner
-                .is_some();
-            menus_open |= ui
-                .menu_button("修正", |ui| {
-                    let previous = commands.len();
-                    correction_buttons(ui, state, selection, selected, ready, &mut commands);
-                    if commands.len() != previous {
-                        ui.close();
-                    }
-                })
-                .inner
-                .is_some();
-            menus_open |= ui
-                .menu_button("工艺", |ui| {
-                    let previous = commands.len();
-                    process_buttons(ui, state, ready, &mut commands);
-                    if commands.len() != previous {
-                        ui.close();
-                    }
-                })
-                .inner
-                .is_some();
-            if let Err(error) = state
-                .cam_workspace
-                .display
-                .menu(ui, &mut state.cam_workspace.menu_open)
-            {
-                crate::push_message(state, error);
-            }
-            menus_open |= ui
-                .menu_button("后处理", |ui| {
-                    let previous = commands.len();
-                    output_buttons(ui, ready, &mut commands);
-                    if commands.len() != previous {
-                        ui.close();
-                    }
-                })
-                .inner
-                .is_some();
-        } else {
-            group(ui, "加工单元", |ui| {
-                unit_buttons(ui, state, selection, ready, &mut commands)
-            });
-            group(ui, "修正与历史", |ui| {
-                correction_buttons(ui, state, selection, selected, ready, &mut commands)
-            });
-            group(ui, "工艺", |ui| {
-                process_buttons(ui, state, ready, &mut commands)
-            });
-            group(ui, "显示", |ui| {
-                if let Err(error) = state
-                    .cam_workspace
-                    .display
-                    .menu(ui, &mut state.cam_workspace.menu_open)
-                {
-                    crate::push_message(state, error);
-                }
-                if button(ui, ready, "CAM_FIT", "适应全部") {
-                    commands.push(Command::Fit);
-                }
-                if button(ui, ready, "CAM_TREE", "机床轨迹") {
-                    commands.push(Command::Trajectory);
-                }
-            });
-            group(ui, "后处理", |ui| {
-                output_buttons(ui, ready, &mut commands)
-            });
+        unit_buttons(ui, state, selection, ready, &mut commands);
+        ui.separator();
+        correction_buttons(ui, state, selection, selected, ready, &mut commands);
+        ui.separator();
+        process_buttons(ui, state, ready, &mut commands);
+        ui.separator();
+        if let Err(error) = state
+            .cam_workspace
+            .display
+            .menu(ui, &mut state.cam_workspace.menu_open)
+        {
+            crate::push_message(state, error);
         }
+        if button(ui, ready, "CAM_FIT", "适应全部") {
+            commands.push(Command::Fit);
+        }
+        if button(ui, ready, "CAM_TREE", "机床轨迹") {
+            commands.push(Command::Trajectory);
+        }
+        output_buttons(ui, ready, &mut commands);
+        ui.separator();
+        if ui
+            .toggle_value(&mut state.cam_workspace.ui.code_open, "G 代码")
+            .changed()
+            && state.cam_workspace.ui.code_open
+        {
+            state.cam_workspace.ui.properties_open = false;
+        }
+        if ui
+            .toggle_value(&mut state.cam_workspace.ui.properties_open, "单元属性")
+            .changed()
+            && state.cam_workspace.ui.properties_open
+        {
+            state.cam_workspace.ui.code_open = false;
+        }
+        ui.toggle_value(&mut state.cam_workspace.ui.tree_open, "加工树");
     });
-    state.cam_workspace.menu_open |= menus_open;
     commands
 }
 
@@ -238,24 +162,22 @@ fn correction_buttons(
     if button(ui, selected && overrides, "CAM_Z", "恢复默认 Z") {
         commands.push(Command::Inherit(selection.cam_selected.clone()));
     }
-    ui.horizontal(|ui| {
-        if button(
-            ui,
-            ready && state.cam_parameters.can_undo(),
-            "CAM_UNDO",
-            "撤销",
-        ) {
-            commands.push(Command::Undo);
-        }
-        if button(
-            ui,
-            ready && state.cam_parameters.can_redo(),
-            "CAM_REDO",
-            "重做",
-        ) {
-            commands.push(Command::Redo);
-        }
-    });
+    if button(
+        ui,
+        ready && state.cam_parameters.can_undo(),
+        "CAM_UNDO",
+        "撤销",
+    ) {
+        commands.push(Command::Undo);
+    }
+    if button(
+        ui,
+        ready && state.cam_parameters.can_redo(),
+        "CAM_REDO",
+        "重做",
+    ) {
+        commands.push(Command::Redo);
+    }
 }
 
 fn process_buttons(
@@ -264,50 +186,53 @@ fn process_buttons(
     ready: bool,
     commands: &mut Vec<Command>,
 ) {
-    ui.add_enabled_ui(ready, |ui| {
-        let mut lazy = state.analysis.lazy_rotation;
-        if ui.checkbox(&mut lazy, "懒旋转").changed() {
+    let mut lazy = state.analysis.lazy_rotation;
+    if ui
+        .add_enabled(ready, egui::Checkbox::new(&mut lazy, "懒旋转"))
+        .changed()
+    {
+        commands.push(Command::Analysis(CamAnalysisUiAction {
+            set_lazy_rotation: Some(lazy),
+            ..Default::default()
+        }));
+    }
+    let mut direction = state.analysis.rotation_direction;
+    for (value, label) in [
+        (
+            crate::cam_analysis::RotationDirection::CounterClockwise,
+            "逆时针",
+        ),
+        (crate::cam_analysis::RotationDirection::Clockwise, "顺时针"),
+    ] {
+        if ui
+            .add_enabled(ready, egui::RadioButton::new(direction == value, label))
+            .clicked()
+            && direction != value
+        {
+            direction = value;
             commands.push(Command::Analysis(CamAnalysisUiAction {
-                set_lazy_rotation: Some(lazy),
+                set_rotation_direction: Some(direction),
                 ..Default::default()
             }));
         }
-        let mut direction = state.analysis.rotation_direction;
-        ui.horizontal(|ui| {
-            let ccw = ui
-                .radio_value(
-                    &mut direction,
-                    crate::cam_analysis::RotationDirection::CounterClockwise,
-                    "逆时针",
-                )
-                .changed();
-            let cw = ui
-                .radio_value(
-                    &mut direction,
-                    crate::cam_analysis::RotationDirection::Clockwise,
-                    "顺时针",
-                )
-                .changed();
-            if ccw || cw {
-                commands.push(Command::Analysis(CamAnalysisUiAction {
-                    set_rotation_direction: Some(direction),
-                    ..Default::default()
-                }));
-            }
-        });
-        let mut fly = state.gcode_profile.fly;
-        let changed = ui.checkbox(&mut fly.enabled, "通用往返飞扫").changed();
-        let rectangle_changed = ui
-            .checkbox(&mut fly.rectangular_enabled, "矩形三段飞扫")
-            .on_hover_text("批内与三阶段之间关光直连、不额外抬刀；详细参数见 G 代码配置")
-            .changed();
-        if changed || rectangle_changed {
-            commands.push(Command::Analysis(CamAnalysisUiAction {
-                fly: Some(fly),
-                ..Default::default()
-            }));
-        }
-    });
+    }
+    let mut fly = state.gcode_profile.fly;
+    let changed = ui
+        .add_enabled(ready, egui::Checkbox::new(&mut fly.enabled, "通用往返飞扫"))
+        .changed();
+    let rectangle_changed = ui
+        .add_enabled(
+            ready,
+            egui::Checkbox::new(&mut fly.rectangular_enabled, "矩形三段飞扫"),
+        )
+        .on_hover_text("批内与三阶段之间关光直连、不额外抬刀；详细参数见 G 代码配置")
+        .changed();
+    if changed || rectangle_changed {
+        commands.push(Command::Analysis(CamAnalysisUiAction {
+            fly: Some(fly),
+            ..Default::default()
+        }));
+    }
 }
 
 fn output_buttons(ui: &mut egui::Ui, ready: bool, commands: &mut Vec<Command>) {
