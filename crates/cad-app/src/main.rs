@@ -49,6 +49,7 @@ mod cam_fly;
 mod cam_parameters;
 mod cam_rect;
 mod cam_sync;
+mod cam_ui;
 mod cam_trajectory;
 mod cam_transfer;
 mod cam_view;
@@ -442,6 +443,7 @@ fn cad_command_input_suspended(state: &ViewerState) -> bool {
         || state.cad_workspace.drafting_menu_open
         || state.cam_workspace.menu_open
         || state.cam_parameters.blocking()
+        || state.cam_workspace.ui.settings_open
 }
 
 fn cad_command_submission(state: &ViewerState, raw: &str) -> String {
@@ -1272,6 +1274,7 @@ fn selection_input(
     let ui_active = ui_state.pointer_over_ui
         || state.cam_workspace.menu_open
         || state.cam_parameters.blocking()
+        || state.cam_workspace.ui.settings_open
         || context.egui_wants_pointer_input()
         || context.egui_is_using_pointer();
     if ui_active {
@@ -1873,6 +1876,8 @@ fn apply_reorder_click(
     {
         return false;
     }
+    cam_parameters::maintain(state);
+    let before = cam_parameters::snapshot(state);
     let target = reorder.start + reorder.clicked.len();
     if target >= reorder.start + reorder.length {
         return false;
@@ -1889,8 +1894,7 @@ fn apply_reorder_click(
         }
     }
     reorder.clicked.push(unit_id);
-    state.derived.plan_changed();
-    rebuild_state_trajectory(state);
+    cam_parameters::commit(state, before, "Ctrl 点击重排加工单元");
     true
 }
 
@@ -1980,11 +1984,130 @@ struct CamAnalysisUiAction {
     manual_tube: Option<cam_analysis::TubeSection>,
     clear_tube: bool,
     apply_machining: Option<usize>,
-    manual_machining: Option<cam::UnitId>,
-    remove_machining: Option<cam::UnitId>,
     move_unit: Option<(u32, usize, isize)>,
     set_lazy_rotation: Option<bool>,
     set_rotation_direction: Option<cam_analysis::RotationDirection>,
+    batch_sections: Option<(BTreeSet<cam::UnitId>, bool)>,
+    batch_trims: Option<(BTreeSet<cam::UnitId>, bool)>,
+    acknowledge_pending: bool,
+    fly: Option<cam_fly::FlyConfig>,
+}
+
+fn apply_cam_analysis(state: &mut ViewerState, cam_action: CamAnalysisUiAction) {
+    let before = cam_parameters::snapshot(state);
+    let label = if cam_action.batch_sections.is_some() {
+        "批量指定/取消加工断面"
+    } else if cam_action.batch_trims.is_some() || cam_action.trim_section.is_some() {
+        "修改断面修边角色"
+    } else if cam_action.pair_sections.is_some() || cam_action.reset_pairs {
+        "修改成品段配对"
+    } else if cam_action.move_unit.is_some() {
+        "调整加工顺序"
+    } else if cam_action.fly.is_some() {
+        "切换飞扫工艺"
+    } else if cam_action.acknowledge_pending {
+        "确认失效加工安排"
+    } else if cam_action.set_lazy_rotation.is_some() || cam_action.set_rotation_direction.is_some()
+    {
+        "修改旋转策略"
+    } else {
+        "应用截面/断面设置"
+    };
+    let mut cam_input_changed = false;
+    let mut pairing_error = None;
+    {
+        let ViewerState {
+            machining: display,
+            cam,
+            analysis,
+            ..
+        } = &mut *state;
+        if let Some((units, enabled)) = cam_action.batch_sections {
+            let mut candidate = analysis.clone();
+            let mut valid = true;
+            for id in units {
+                let exists = candidate.machining_sections.iter().any(|s| s.unit_id == id);
+                if enabled && !exists {
+                    valid &= candidate.apply_manual_machining_section(id, display, cam);
+                } else if !enabled && exists {
+                    candidate.remove_machining_section(id, display, cam);
+                }
+            }
+            if valid {
+                *analysis = candidate;
+                cam_input_changed = true;
+            } else {
+                pairing_error = Some("所选单元不满足加工断面条件，本批未应用".into());
+            }
+        }
+        if let Some((units, trim)) = cam_action.batch_trims {
+            for id in units {
+                if analysis.machining_sections.iter().any(|s| s.unit_id == id) {
+                    analysis.set_trim_section(id, trim, display, cam);
+                    cam_input_changed = true;
+                }
+            }
+        }
+        if cam_action.acknowledge_pending {
+            analysis.pending_arrangements.clear();
+            cam_input_changed = true;
+        }
+        if cam_action.clear_tube {
+            analysis.clear_tube_section(display, cam);
+            cam_input_changed = true;
+        }
+        if cam_action.reset_pairs {
+            analysis.reset_section_pairs(display, cam);
+            cam_input_changed = true;
+        }
+        if let Some((left, right)) = cam_action.pair_sections {
+            match analysis.pair_sections(left, right, display, cam) {
+                Ok(()) => cam_input_changed = true,
+                Err(error) => pairing_error = Some(error),
+            }
+        }
+        if let Some((unit, trim)) = cam_action.trim_section {
+            analysis.set_trim_section(unit, trim, display, cam);
+            cam_input_changed = true;
+        }
+        if let Some(index) = cam_action.apply_tube {
+            analysis.apply_tube_candidate(index, display, cam);
+            cam_input_changed = true;
+        }
+        if let Some(section) = cam_action.manual_tube {
+            analysis.apply_manual_tube(section, display, cam);
+            cam_input_changed = true;
+        }
+        if let Some(index) = cam_action.apply_machining {
+            analysis.apply_machining_candidate(index, display, cam);
+            cam_input_changed = true;
+        }
+        if let Some((group_id, index, delta)) = cam_action.move_unit {
+            if analysis.move_plan_unit(display, cam, group_id, index, delta) {
+                cam_input_changed = true;
+            }
+        }
+        if let Some(lazy) = cam_action.set_lazy_rotation {
+            if analysis.set_plan_options(lazy, analysis.rotation_direction, display, cam) {
+                cam_input_changed = true;
+            }
+        }
+        if let Some(direction) = cam_action.set_rotation_direction {
+            if analysis.set_plan_options(analysis.lazy_rotation, direction, display, cam) {
+                cam_input_changed = true;
+            }
+        }
+    }
+    if let Some(fly) = cam_action.fly {
+        state.gcode_profile.fly = fly;
+        cam_input_changed = true;
+    }
+    if let Some(error) = pairing_error {
+        push_message(state, format!("CAM 操作未完成：{error}"));
+    }
+    if cam_input_changed {
+        cam_parameters::commit(state, before, label);
+    }
 }
 
 fn valid_tube_draft(t: &cam_analysis::TubeSection) -> bool {
@@ -2626,6 +2749,7 @@ fn drawing_ui(
     context.set_visuals(egui::Visuals::dark());
 
     let mut command_request = None;
+    let mut cam_commands = Vec::new();
     if cad_command_input_suspended(&state) {
         state.cad_workspace.context = None;
     }
@@ -3249,14 +3373,7 @@ fn drawing_ui(
                 state.dynamic_input.reset_fields();
                 state.command_input.clear();
             }
-            if space.mode == SpaceMode::Cam {
-                let workspace = &mut state.cam_workspace;
-                if let Err(error) = workspace.display.menu(ui, &mut workspace.menu_open) {
-                    push_message(&mut state, error);
-                }
-            } else {
-                state.cam_workspace.menu_open = false;
-            }
+            if space.mode == SpaceMode::Cad { state.cam_workspace.menu_open = false; }
             ui.separator();
             ui.add(egui::Label::new(&current_name).truncate());
         });
@@ -3301,6 +3418,10 @@ fn drawing_ui(
         if let Some(action) = ribbon.inner.edit {
             cad_action = Some(action);
         }
+    } else {
+        let ribbon = egui::Panel::top("cam_ribbon").show(&mut root, |ui| cam_ui::ribbon(ui, &mut state, &selection));
+        menu_rect = menu_rect.union(ribbon.response.rect);
+        cam_commands.extend(ribbon.inner);
     }
     if select_all {
         selection.clear_grips();
@@ -3591,7 +3712,6 @@ fn drawing_ui(
         rect.union(task_panel.response.rect)
     });
 
-    let mut cam_action = CamAnalysisUiAction::default();
     let mut locate_target = None;
     let mut scope_action = None;
     let scope_ids: BTreeSet<_> = if space.mode == SpaceMode::Cad {
@@ -3604,13 +3724,9 @@ fn drawing_ui(
             .flat_map(|u| u.members.iter().copied())
             .collect()
     };
-    let mut pane_open = space.mode == SpaceMode::Cam || state.cad_workspace.open;
+    let mut pane_open = space.mode == SpaceMode::Cad && state.cad_workspace.open;
     let mut close_pane = false;
-    let feature_panel = (if space.mode == SpaceMode::Cad {
-        egui::Panel::right("cad_properties")
-    } else {
-        egui::Panel::left("feature_info")
-    })
+    let feature_panel = if space.mode == SpaceMode::Cad { egui::Panel::right("cad_properties")
     .default_size(300.0)
     .min_size(180.0)
     .max_size((context.viewport_rect().width() * 0.55).max(180.0))
@@ -3857,192 +3973,9 @@ fn drawing_ui(
                         }
                     });
             }
-            SpaceMode::Cam => {
-                let ViewerState {
-                    derived,
-                    gcode_profile,
-                    ..
-                } = &mut *state;
-                derived.observe_profile(gcode_profile);
-                let versions = state.derived.inputs;
-                ui.small(format!(
-                    "图纸 v{} · 几何 v{} · 属性 v{} · 配置 v{} · 安排 v{} · 范围 v{}",
-                    versions.document,
-                    versions.geometry,
-                    versions.properties,
-                    versions.config,
-                    versions.plan,
-                    versions.scope
-                ));
-                ui.small(if state.derived.trajectory_current() {
-                    "轨迹已按当前版本计算；导出前仍会校验"
-                } else {
-                    "轨迹待重算；导出前会使用当前版本重算"
-                });
-                if !state.analysis.pending_arrangements.is_empty() {
-                    ui.colored_label(egui::Color32::YELLOW, "加工安排有失效项，导出已暂停：");
-                    for issue in &state.analysis.pending_arrangements {
-                        ui.label(issue);
-                    }
-                    if ui
-                        .add_enabled(
-                            state.derived.sources_current(),
-                            egui::Button::new("已核对并处理失效安排，使用当前安排"),
-                        )
-                        .clicked()
-                    {
-                        state.analysis.pending_arrangements.clear();
-                        state.derived.plan_changed();
-                        rebuild_state_trajectory(&mut state);
-                    }
-                }
-                ui.small("加工采样：弦差 0.01 mm · 曲线内转角 3°；独立于显示折线。");
-                if state
-                    .drawing
-                    .as_ref()
-                    .is_some_and(|d| d.document().import_report.has_omissions())
-                    && !state.file_ui.coverage_acknowledged
-                {
-                    ui.colored_label(
-                        egui::Color32::YELLOW,
-                        "有未转换对象，导出前需核对加工范围。",
-                    );
-                    if ui.button("打开导入报告并确认范围").clicked() {
-                        state.file_ui.report_open = true;
-                    }
-                }
-                if let Some(error) = &state.machining_error {
-                    ui.colored_label(egui::Color32::LIGHT_RED, error);
-                }
-                let cam_ready = state.derived.sources_current();
-                if !cam_ready {
-                    ui.colored_label(
-                        egui::Color32::YELLOW,
-                        "图纸已更新，加工分析待完成；可返回 CAD 继续编辑",
-                    );
-                }
-                ui.add_enabled_ui(cam_ready, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("cam_features")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let ViewerState {
-                                analysis,
-                                trajectory,
-                                manual_tube,
-                                manual_pair,
-                                ..
-                            } = &mut *state;
-                            cam_action = cam_analysis_ui(
-                                ui,
-                                analysis,
-                                trajectory.as_ref(),
-                                manual_tube,
-                                manual_pair,
-                            );
-                            ui.separator();
-
-                            {
-                                let ViewerState { cam_parameters, analysis, gcode_profile, .. } = &mut *state;
-                                cam_parameters.properties(
-                                    ui, &selection.cam_selected, analysis,
-                                    gcode_profile.machining_z_offset,
-                                );
-                            }
-
-                            let selected_units: Vec<&cam::MachiningUnit> = state
-                                .cam
-                                .units
-                                .iter()
-                                .filter(|unit| selection.cam_selected.contains(&unit.id))
-                                .collect();
-
-                            if selected_units.is_empty() {
-                                ui.label("未选择加工单元");
-                                ui.label("左键点选 / 拖拽框选");
-                                ui.label("Shift + 左键追加选择");
-                            } else {
-                                ui.label(format!("已选择 {} 个加工单元", selected_units.len()));
-                                ui.separator();
-                                if selected_units.len() == 1 {
-                                    if state.derived.trajectory_current() {
-                                        if let Some(strategy) = state.trajectory.as_ref()
-                                            .and_then(|t| t.unit_strategy(selected_units[0].id)) {
-                                            ui.label(format!("实际工艺：{strategy}"));
-                                        }
-                                    } else { ui.label("实际工艺：待重算"); }
-                                    let zone_profile =
-                                        state.analysis.zone_profiles.get(&selected_units[0].id);
-                                    let section_index =
-                                        state.analysis.machining_sections.iter().position(
-                                            |section| section.unit_id == selected_units[0].id,
-                                        );
-                                    let machining_candidate =
-                                        state.analysis.machining_candidates.iter().any(
-                                            |candidate| candidate.unit_id == selected_units[0].id,
-                                        );
-                                    cam_unit_info_ui(
-                                        ui,
-                                        selected_units[0],
-                                        &state.machining,
-                                        zone_profile,
-                                        section_index,
-                                        machining_candidate,
-                                        "single",
-                                    );
-                                    ui.separator();
-                                    if section_index.is_some() {
-                                        if ui.button("取消加工断面").clicked() {
-                                            cam_action.remove_machining =
-                                                Some(selected_units[0].id);
-                                        }
-                                    } else if selected_units[0].closed
-                                        && state.analysis.tube_section.is_some()
-                                    {
-                                        if ui.button("设为加工断面").clicked() {
-                                            cam_action.manual_machining =
-                                                Some(selected_units[0].id);
-                                        }
-                                    }
-                                } else {
-                                    for unit in selected_units {
-                                        egui::CollapsingHeader::new(format!(
-                                            "加工单元  #{:016X}",
-                                            unit.id.0
-                                        ))
-                                        .id_salt(unit.id)
-                                        .default_open(false)
-                                        .show(ui, |ui| {
-                                            let zone_profile =
-                                                state.analysis.zone_profiles.get(&unit.id);
-                                            let section_index = state
-                                                .analysis
-                                                .machining_sections
-                                                .iter()
-                                                .position(|section| section.unit_id == unit.id);
-                                            let machining_candidate = state
-                                                .analysis
-                                                .machining_candidates
-                                                .iter()
-                                                .any(|candidate| candidate.unit_id == unit.id);
-                                            cam_unit_info_ui(
-                                                ui,
-                                                unit,
-                                                &state.machining,
-                                                zone_profile,
-                                                section_index,
-                                                machining_candidate,
-                                                "multi",
-                                            )
-                                        });
-                                    }
-                                }
-                            }
-                        });
-                });
-            }
+            SpaceMode::Cam => {}
         }
-    });
+    }) } else { None };
 
     if space.mode == SpaceMode::Cad {
         // A close button or a dragged panel edge can both collapse the palette.
@@ -4051,6 +3984,9 @@ fn drawing_ui(
     let feature_rect = feature_panel
         .map(|panel| panel.response.rect)
         .unwrap_or(egui::Rect::NOTHING);
+    let cam_panel_rects = if space.mode == SpaceMode::Cam {
+        cam_ui::panels(&mut root, &mut state, &mut selection, &mut cam_commands)
+    } else { Vec::new() };
     let canvas_rect = root.available_rect_before_wrap();
     ui_state.canvas_rect = Some(canvas_rect);
     if let Some(command) = command_request {
@@ -4069,104 +4005,8 @@ fn drawing_ui(
         }
     }
 
-    let mut cam_input_changed = false;
-    let mut pairing_error = None;
-    {
-        let ViewerState {
-            machining: display,
-            cam,
-            analysis,
-            ..
-        } = &mut *state;
-        if cam_action.clear_tube {
-            analysis.clear_tube_section(display, cam);
-            cam_input_changed = true;
-        }
-        if cam_action.reset_pairs {
-            analysis.reset_section_pairs(display, cam);
-            cam_input_changed = true;
-        }
-        if let Some((left, right)) = cam_action.pair_sections {
-            match analysis.pair_sections(left, right, display, cam) {
-                Ok(()) => cam_input_changed = true,
-                Err(error) => pairing_error = Some(error),
-            }
-        }
-        if let Some((unit, trim)) = cam_action.trim_section {
-            analysis.set_trim_section(unit, trim, display, cam);
-            cam_input_changed = true;
-        }
-        if let Some(index) = cam_action.apply_tube {
-            analysis.apply_tube_candidate(index, display, cam);
-            cam_input_changed = true;
-        }
-        if let Some(section) = cam_action.manual_tube {
-            analysis.apply_manual_tube(section, display, cam);
-            cam_input_changed = true;
-        }
-        if let Some(index) = cam_action.apply_machining {
-            analysis.apply_machining_candidate(index, display, cam);
-            cam_input_changed = true;
-        }
-        if let Some(unit_id) = cam_action.manual_machining {
-            if analysis.apply_manual_machining_section(unit_id, display, cam) {
-                cam_input_changed = true;
-            }
-        }
-        if let Some(unit_id) = cam_action.remove_machining {
-            if analysis.remove_machining_section(unit_id, display, cam) {
-                cam_input_changed = true;
-            }
-        }
-        if let Some((group_id, index, delta)) = cam_action.move_unit {
-            if analysis.move_plan_unit(display, cam, group_id, index, delta) {
-                cam_input_changed = true;
-            }
-        }
-        if let Some(lazy) = cam_action.set_lazy_rotation {
-            if analysis.set_plan_options(lazy, analysis.rotation_direction, display, cam) {
-                cam_input_changed = true;
-            }
-        }
-        if let Some(direction) = cam_action.set_rotation_direction {
-            if analysis.set_plan_options(analysis.lazy_rotation, direction, display, cam) {
-                cam_input_changed = true;
-            }
-        }
-    }
-    if let Some(error) = pairing_error {
-        push_message(&mut state, format!("断面配对失败：{error}"));
-    }
-    if cam_input_changed {
-        state.derived.plan_changed();
-        rebuild_state_trajectory(&mut state);
-    }
-    if let Some(unit) = cam_action.locate_unit {
-        if let Some(unit) = state.cam.unit(unit) {
-            selection.cam_selected = [unit.id].into_iter().collect();
-            focus_entities(
-                context,
-                &state,
-                &mut camera,
-                &unit.members.iter().copied().collect(),
-            );
-        }
-        if let Some(order) = state
-            .analysis
-            .plan
-            .groups
-            .iter()
-            .flat_map(|g| &g.units)
-            .find(|u| u.unit_id == unit)
-            .map(|u| u.order)
-        {
-            let ViewerState {
-                trajectory_view,
-                trajectory,
-                ..
-            } = &mut *state;
-            trajectory_view.focus_order(order, trajectory.as_ref());
-        }
+    for command in cam_commands {
+        cam_ui::execute(&mut state, &mut selection, &mut space, &mut camera, context, command);
     }
     if let Some(exclude) = scope_action {
         let before = state.excluded.clone();
@@ -4304,7 +4144,9 @@ fn drawing_ui(
         quick_export_gcode_file(&mut state);
     }
     if fit_clicked {
-        state.fit_dirty = true;
+        if space.mode == SpaceMode::Cam {
+            cam_ui::execute(&mut state, &mut selection, &mut space, &mut camera, context, cam_ui::Command::Fit);
+        } else { state.fit_dirty = true; }
     }
 
     if space.mode == SpaceMode::Cam && !state.gcode_settings_open && state.derived.sources_current()
@@ -4424,11 +4266,17 @@ fn drawing_ui(
         && !state.performance.open
         && !state.trajectory_view.open
     {
-        cam_parameters::ui(
+        if let Some(command) = cam_parameters::ui(
             &mut state, &mut selection, context, canvas_rect, view_camera, view_transform,
-        );
+        ) {
+            cam_ui::execute(&mut state, &mut selection, &mut space, &mut camera, context, command);
+        }
+        if let Some(command) = cam_ui::settings(context, &mut state) {
+            cam_ui::execute(&mut state, &mut selection, &mut space, &mut camera, context, command);
+        }
     } else {
         state.cam_parameters.dismiss();
+        state.cam_workspace.ui.settings_open = false;
     }
     cad_file::import_report_ui(context, &mut state);
     if !state.gcode_settings_open && !state.file_ui.report_open {
@@ -4531,6 +4379,7 @@ fn drawing_ui(
         .map(|position| {
             menu_rect.expand(6.0).contains(position)
                 || feature_rect.expand(8.0).contains(position)
+                || cam_panel_rects.iter().any(|rect| rect.expand(6.0).contains(position))
                 || command_rect.expand(6.0).contains(position)
                 || progress_rect.contains(position)
         })
@@ -4539,6 +4388,7 @@ fn drawing_ui(
         || state.file_ui.report_open
         || drafting_menu_was_open
         || cam_display_menu_was_open
+        || state.cam_workspace.ui.settings_open
         || state.cam_parameters.blocking()
         || state.cam_workspace.menu_open
         || state.cad_workspace.drafting_menu_open
@@ -6352,11 +6202,15 @@ fn focus_entities(
             }
         }
     }
+    focus_bounds(camera, min, max, context.viewport_rect());
+}
+
+fn focus_bounds(camera: &mut CameraRig, min: [f64; 3], max: [f64; 3], viewport: egui::Rect) {
     if min[0].is_finite() {
         camera.target = std::array::from_fn(|i| (min[i] + max[i]) * 0.5);
         let span = (0..3).map(|i| max[i] - min[i]).fold(1.0, f64::max);
         camera.ortho_scale =
-            (span * 1.8 / context.viewport_rect().height().max(100.0) as f64) as f32;
+            (span * 1.8 / viewport.height().min(viewport.width()).max(100.0) as f64) as f32;
         camera.distance = (span * 2.0).max(10.0) as f32;
     }
 }

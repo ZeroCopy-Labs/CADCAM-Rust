@@ -90,6 +90,55 @@ impl TrajectoryView {
         &self.segments
     }
 
+    fn visible(
+        &self,
+        s: &Segment,
+        order: Option<u32>,
+        display: &crate::cam_workspace::DisplaySettings,
+    ) -> bool {
+        display.paths
+            && (if s.cutting {
+                display.cutting
+            } else if s.fly {
+                display.fly
+            } else {
+                display.rapid
+            })
+            && (!self.only_unit || s.order == order)
+            && (!self.played_only || s.movement <= self.index)
+    }
+
+    pub fn overlay_bounds(
+        &self,
+        trajectory: Option<&MachineTrajectory>,
+        display: &crate::cam_workspace::DisplaySettings,
+        center: Option<[f64; 2]>,
+    ) -> Option<([f64; 3], [f64; 3])> {
+        let t = trajectory.filter(|_| self.version.is_some())?;
+        let order = t
+            .unit_ranges
+            .iter()
+            .find(|r| self.index >= r.start && self.index < r.end)
+            .map(|r| r.order);
+        let mut min = [f64::INFINITY; 3];
+        let mut max = [f64::NEG_INFINITY; 3];
+        for s in &self.segments {
+            if !self.visible(s, order, display) {
+                continue;
+            }
+            for p in [
+                workpiece(s.a, s.angles[0], center),
+                workpiece(s.b, s.angles[1], center),
+            ] {
+                for i in 0..3 {
+                    min[i] = min[i].min(p[i]);
+                    max[i] = max[i].max(p[i]);
+                }
+            }
+        }
+        min[0].is_finite().then_some((min, max))
+    }
+
     /// Returns a request to rebuild the current trajectory.
     pub fn controls(
         &mut self,
@@ -181,15 +230,7 @@ impl TrajectoryView {
             .find(|r| self.index >= r.start && self.index < r.end)
             .map(|r| r.order);
         for s in &self.segments {
-            if !display.paths
-                || (s.cutting && !display.cutting)
-                || (s.fly && !display.fly)
-                || (!s.cutting && !s.fly && !display.rapid)
-                || self.only_unit && s.order != order
-                || self.played_only && s.movement > self.index
-            {
-                continue;
-            }
+            if !self.visible(s, order, display) { continue; }
             let color = if s.movement == self.index {
                 Color::srgb(1.0, 0.9, 0.1)
             } else if s.cutting {
@@ -238,6 +279,14 @@ impl TrajectoryView {
             }
         }
     }
+    pub fn focus_movement(&mut self, index: usize, trajectory: Option<&MachineTrajectory>) {
+        if let Some(t) = trajectory.filter(|t| !t.moves.is_empty()) {
+            self.index = index.min(t.moves.len() - 1);
+            self.playing = false;
+            self.fraction = 0.0;
+        }
+    }
+
     pub fn focus_order(&mut self, order: u32, trajectory: Option<&MachineTrajectory>) {
         if let Some(range) =
             trajectory.and_then(|t| t.unit_ranges.iter().find(|r| r.order == order))

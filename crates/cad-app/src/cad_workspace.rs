@@ -903,7 +903,7 @@ fn color_ui(
 }
 
 /// Vector icons stay sharp at any display scale and do not depend on glyph fonts.
-fn button(ui: &mut egui::Ui, command: &str, label: &str) -> egui::Response {
+pub(crate) fn button(ui: &mut egui::Ui, command: &str, label: &str) -> egui::Response {
     let width = (label.chars().count() as f32 * 13.0 + 30.0).max(76.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 23.0), egui::Sense::click());
     let visuals = ui.style().interact(&response);
@@ -948,6 +948,7 @@ fn button(ui: &mut egui::Ui, command: &str, label: &str) -> egui::Response {
                 "{label} · {command}\n输入半径/距离，依次点击两条直线要保留的一侧；预览后确认。"
             )
         }
+        _ if command.starts_with("CAM_") => label.to_string(),
         _ => format!("{label} · {command}"),
     })
 }
@@ -964,6 +965,42 @@ fn icon(painter: &egui::Painter, rect: egui::Rect, command: &str, color: egui::C
         ));
     };
     match command {
+        "CAM_Z" => {
+            path(&[(8., 1.), (8., 16.)]);
+            path(&[(4., 5.), (8., 1.), (12., 5.)]);
+            line(p(2., 15.), p(15., 15.));
+        }
+        "CAM_TREE" => {
+            path(&[(3., 1.), (3., 14.), (7., 14.)]);
+            line(p(3., 7.), p(7., 7.));
+            for y in [5., 12.] {
+                painter.rect_stroke(
+                    egui::Rect::from_min_max(p(7., y), p(15., y + 4.)),
+                    0.,
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        "CAM_CODE" => {
+            path(&[(6., 3.), (1., 8.), (6., 13.)]);
+            path(&[(11., 3.), (16., 8.), (11., 13.)]);
+            line(p(10., 2.), p(7., 15.));
+        }
+        "CAM_UNDO" | "CAM_REDO" => {
+            path(&[(3., 5.), (12., 5.), (15., 8.), (15., 14.)]);
+            path(&[(7., 1.), (3., 5.), (7., 9.)]);
+        }
+        "CAM_FIT" => {
+            for (x, y, sx, sy) in [
+                (1., 1., 1., 1.),
+                (16., 1., -1., 1.),
+                (1., 16., 1., -1.),
+                (16., 16., -1., -1.),
+            ] {
+                path(&[(x + 4. * sx, y), (x, y), (x, y + 4. * sy)]);
+            }
+        }
         "LINE" => {
             line(p(2., 15.), p(15., 2.));
             for c in [p(2., 15.), p(15., 2.)] {

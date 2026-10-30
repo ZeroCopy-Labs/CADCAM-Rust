@@ -1,5 +1,5 @@
-//! Unit Z overrides, their confirmation UI and a parameter-only undo history.
-use std::collections::{BTreeMap, BTreeSet};
+//! CAM parameter transactions, unit Z confirmation and shared context actions.
+use std::collections::BTreeSet;
 
 use bevy::prelude::*;
 use bevy_egui::egui;
@@ -13,6 +13,7 @@ pub struct Controls {
     epoch: Option<(u64, u64, u64)>,
     undo: Vec<Change>,
     redo: Vec<Change>,
+    baseline: Option<Snapshot>,
 }
 
 struct Editor {
@@ -20,9 +21,16 @@ struct Editor {
     height: f64,
 }
 
+#[derive(Clone, PartialEq)]
+pub struct Snapshot {
+    setup: crate::cam_analysis::MachiningSetup,
+    fly: crate::cam_fly::FlyConfig,
+}
+
 struct Change {
-    before: BTreeMap<UnitId, Option<f64>>,
-    after: BTreeMap<UnitId, Option<f64>>,
+    before: Snapshot,
+    after: Snapshot,
+    label: String,
 }
 
 enum Action {
@@ -32,6 +40,16 @@ enum Action {
 }
 
 impl Controls {
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+    pub fn open_context(&mut self, position: egui::Pos2, units: BTreeSet<UnitId>) {
+        self.context = Some((position, units));
+    }
+
     pub fn dismiss(&mut self) {
         self.context = None;
         self.editor = None;
@@ -41,7 +59,7 @@ impl Controls {
         self.context.is_some() || self.editor.is_some()
     }
 
-    fn begin(&mut self, units: &BTreeSet<UnitId>, analysis: &CamAnalysis, default: f64) {
+    pub fn begin(&mut self, units: &BTreeSet<UnitId>, analysis: &CamAnalysis, default: f64) {
         if let Some(id) = units.first() {
             self.editor = Some(Editor {
                 units: units.clone(),
@@ -97,81 +115,127 @@ impl Controls {
     }
 }
 
-/// A geometry/scope change starts a new parameter history; IDs are never rebound by display order.
+pub fn snapshot(state: &ViewerState) -> Snapshot {
+    Snapshot {
+        setup: state.analysis.setup(),
+        fly: state.gcode_profile.fly,
+    }
+}
+
+/// A geometry/scope change starts a new history; external configuration edits reset its baseline.
 pub fn maintain(state: &mut ViewerState) {
     let epoch = (
         state.load_version,
         state.derived.inputs.geometry,
         state.derived.inputs.scope,
     );
+    let current = snapshot(state);
     if state.cam_parameters.epoch != Some(epoch) {
         state.cam_parameters = Controls {
             epoch: Some(epoch),
+            baseline: Some(current),
             ..Default::default()
         };
+    } else if state.cam_parameters.baseline.as_ref() != Some(&current) {
+        state.cam_parameters.undo.clear();
+        state.cam_parameters.redo.clear();
+        state.cam_parameters.baseline = Some(current);
     }
 }
 
-fn apply_values(analysis: &mut CamAnalysis, values: &BTreeMap<UnitId, Option<f64>>) {
-    for (id, value) in values {
-        if let Some(height) = value {
-            analysis.z_overrides.insert(*id, *height);
-        } else {
-            analysis.z_overrides.remove(id);
-        }
+pub fn commit(state: &mut ViewerState, before: Snapshot, label: impl Into<String>) -> bool {
+    let after = snapshot(state);
+    if before == after {
+        return false;
     }
+    let label = label.into();
+    state.cam_parameters.baseline = Some(after.clone());
+    state.cam_parameters.undo.push(Change {
+        before,
+        after,
+        label: label.clone(),
+    });
+    if state.cam_parameters.undo.len() > 100 {
+        state.cam_parameters.undo.remove(0);
+    }
+    state.cam_parameters.redo.clear();
+    state.derived.plan_changed();
+    crate::rebuild_state_trajectory(state);
+    crate::push_message(state, label);
+    true
+}
+
+pub fn restore_default(state: &mut ViewerState, units: BTreeSet<UnitId>) {
+    apply(state, Action::Set(units, None));
+}
+
+pub fn history(state: &mut ViewerState, redo: bool) {
+    apply(state, if redo { Action::Redo } else { Action::Undo });
 }
 
 fn apply(state: &mut ViewerState, action: Action) {
-    let message = match action {
+    match action {
         Action::Set(units, height) => {
             if height.is_some_and(|h| !h.is_finite() || h < 0.0) {
                 return;
             }
-            let before: BTreeMap<_, _> = units
-                .into_iter()
-                .filter(|id| state.cam.unit(*id).is_some())
-                .filter_map(|id| {
-                    let old = state.analysis.z_overrides.get(&id).copied();
-                    (old != height).then_some((id, old))
-                })
-                .collect();
-            if before.is_empty() {
-                return;
+            let before = snapshot(state);
+            let count = units.len();
+            for id in units.into_iter().filter(|id| state.cam.unit(*id).is_some()) {
+                if let Some(h) = height {
+                    state.analysis.z_overrides.insert(id, h);
+                } else {
+                    state.analysis.z_overrides.remove(&id);
+                }
             }
-            let after = before.keys().map(|id| (*id, height)).collect();
-            apply_values(&mut state.analysis, &after);
-            let count = before.len();
-            state.cam_parameters.undo.push(Change { before, after });
-            if state.cam_parameters.undo.len() > 100 {
-                state.cam_parameters.undo.remove(0);
-            }
-            state.cam_parameters.redo.clear();
-            height.map_or_else(
+            let label = height.map_or_else(
                 || format!("{count} 个单元恢复全局 Z 修正"),
-                |h| format!("{count} 个单元的 Z 修正覆盖设为 {h:.3} mm"),
-            )
+                |h| format!("{count} 个单元 Z 修正设为 {h:.3} mm"),
+            );
+            commit(state, before, label);
         }
-        Action::Undo => {
-            let Some(change) = state.cam_parameters.undo.pop() else {
+        Action::Undo | Action::Redo => {
+            let redo = matches!(action, Action::Redo);
+            let stack = if redo {
+                &state.cam_parameters.redo
+            } else {
+                &state.cam_parameters.undo
+            };
+            let Some(change) = stack.last() else {
                 return;
             };
-            apply_values(&mut state.analysis, &change.before);
-            state.cam_parameters.redo.push(change);
-            "已撤销 CAM 单元 Z 修正".into()
-        }
-        Action::Redo => {
-            let Some(change) = state.cam_parameters.redo.pop() else {
-                return;
+            let target = if redo { &change.after } else { &change.before };
+            let restored =
+                CamAnalysis::restore_history(target.setup.clone(), &state.machining, &state.cam);
+            match restored {
+                Ok(analysis) => {
+                    state.gcode_profile.fly = target.fly;
+                    state.manual_tube = analysis.tube_section.clone().unwrap_or_default();
+                    state.manual_pair = [None, None];
+                    state.analysis = analysis;
+                }
+                Err(error) => {
+                    crate::push_message(state, format!("CAM 历史无法恢复：{error}"));
+                    return;
+                }
+            }
+            let change = if redo {
+                state.cam_parameters.redo.pop().unwrap()
+            } else {
+                state.cam_parameters.undo.pop().unwrap()
             };
-            apply_values(&mut state.analysis, &change.after);
-            state.cam_parameters.undo.push(change);
-            "已重做 CAM 单元 Z 修正".into()
+            let label = format!("{}：{}", if redo { "重做" } else { "撤销" }, change.label);
+            if redo {
+                state.cam_parameters.undo.push(change);
+            } else {
+                state.cam_parameters.redo.push(change);
+            }
+            state.cam_parameters.baseline = Some(snapshot(state));
+            state.derived.plan_changed();
+            crate::rebuild_state_trajectory(state);
+            crate::push_message(state, label);
         }
-    };
-    state.derived.plan_changed();
-    crate::rebuild_state_trajectory(state);
-    crate::push_message(state, message);
+    }
 }
 
 pub fn ui(
@@ -181,16 +245,19 @@ pub fn ui(
     canvas: egui::Rect,
     camera: &Camera,
     transform: &GlobalTransform,
-) {
-    maintain(state);
+) -> Option<crate::cam_ui::Command> {
     if !state.derived.sources_current() {
         state.cam_parameters.context = None;
         state.cam_parameters.editor = None;
-        return;
+        return None;
     }
+    let mut command = None;
     let mut action = None;
     let mut opened = false;
-    if !state.cam_parameters.blocking() && !state.cam_workspace.menu_open {
+    if !state.cam_parameters.blocking()
+        && !state.cam_workspace.menu_open
+        && !state.cam_workspace.ui.settings_open
+    {
         if let Some(pos) = ctx
             .input(|i| i.pointer.interact_pos())
             .filter(|p| canvas.contains(*p))
@@ -257,10 +324,12 @@ pub fn ui(
                         action = Some(Action::Set(units.clone(), None));
                     }
                     ui.separator();
+                    command = crate::cam_ui::context_actions(ui, state, &units);
+                    ui.separator();
                     if ui
                         .add_enabled(
                             !state.cam_parameters.undo.is_empty(),
-                            egui::Button::new("撤销 Z 修正  Ctrl+Z"),
+                            egui::Button::new("撤销 CAM 参数  Ctrl+Z"),
                         )
                         .clicked()
                     {
@@ -269,7 +338,7 @@ pub fn ui(
                     if ui
                         .add_enabled(
                             !state.cam_parameters.redo.is_empty(),
-                            egui::Button::new("重做 Z 修正  Ctrl+Y"),
+                            egui::Button::new("重做 CAM 参数  Ctrl+Y"),
                         )
                         .clicked()
                     {
@@ -278,6 +347,7 @@ pub fn ui(
                 });
             });
         if action.is_some()
+            || command.is_some()
             || !opened
                 && (ctx.input(|i| i.key_pressed(egui::Key::Escape))
                     || ctx.input(|i| {
@@ -332,4 +402,5 @@ pub fn ui(
     if let Some(action) = action {
         apply(state, action);
     }
+    command
 }

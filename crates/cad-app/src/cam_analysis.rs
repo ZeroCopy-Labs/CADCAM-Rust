@@ -593,6 +593,23 @@ impl CamAnalysis {
         display: &DisplayData,
         cam: &CamModel,
     ) -> Result<Self, String> {
+        Self::restore_choices(setup, display, cam, true)
+    }
+
+    pub fn restore_history(
+        setup: MachiningSetup,
+        display: &DisplayData,
+        cam: &CamModel,
+    ) -> Result<Self, String> {
+        Self::restore_choices(setup, display, cam, false)
+    }
+
+    fn restore_choices(
+        setup: MachiningSetup,
+        display: &DisplayData,
+        cam: &CamModel,
+        reconcile: bool,
+    ) -> Result<Self, String> {
         if setup.z_overrides.values().any(|h| !h.is_finite() || *h < 0.0)
         {
             return Err("项目单元 Z 修正必须为有限非负值".into());
@@ -631,7 +648,7 @@ impl CamAnalysis {
         if refs.iter().any(|id| !units.contains(id)) {
             return Err("项目加工安排引用了不存在或已排除的单元，已停止打开".into());
         }
-        let analysis = Self {
+        let mut analysis = Self {
             tube_section: setup.tube,
             tube_cleared: setup.tube_cleared,
             lazy_rotation: setup.lazy_rotation,
@@ -648,8 +665,18 @@ impl CamAnalysis {
             z_overrides: setup.z_overrides,
             ..Default::default()
         };
-        // Reconcile against the exact restored source identities, then regenerate all derived values.
-        Ok(analysis.reconcile(cam, cam, display))
+        if reconcile {
+            // Project loading reconciles identities; same-geometry undo restores exact formal choices.
+            Ok(analysis.reconcile(cam, cam, display))
+        } else {
+            analysis.tube_candidates = detect_tube_candidates(display, cam);
+            if analysis.tube_section.is_some() {
+                analysis.rebuild_after_tube(display, cam);
+            } else {
+                analysis.rebuild_without_tube_section(display, cam);
+            }
+            Ok(analysis)
+        }
     }
 
     /// Rebuild derived geometry while retaining only exact source-member identities.

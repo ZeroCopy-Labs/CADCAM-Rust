@@ -108,6 +108,7 @@ impl DisplaySettings {
 #[derive(Default)]
 pub struct Workspace {
     pub display: DisplaySettings,
+    pub ui: crate::cam_ui::Controls,
     pub menu_open: bool,
     corrected: DisplayData,
     pub picking: PickCache,
@@ -257,6 +258,30 @@ pub fn update_picking(state: &mut ViewerState, camera: &Camera, transform: &Glob
 }
 
 impl Workspace {
+    pub fn selection_bounds(
+        &self,
+        cam: &crate::cam::CamModel,
+        selected: &std::collections::BTreeSet<UnitId>,
+    ) -> Option<([f64; 3], [f64; 3])> {
+        if !self.display.units {
+            return None;
+        }
+        let mut min = [f64::INFINITY; 3];
+        let mut max = [f64::NEG_INFINITY; 3];
+        for path in self.corrected.paths.iter().filter(|p| {
+            cam.unit_for_entity(p.entity_id)
+                .is_some_and(|id| selected.contains(&id))
+        }) {
+            for p in &path.points {
+                for i in 0..3 {
+                    min[i] = min[i].min(p[i]);
+                    max[i] = max[i].max(p[i]);
+                }
+            }
+        }
+        min[0].is_finite().then_some((min, max))
+    }
+
     pub fn draw_units(
         &self,
         gizmos: &mut Gizmos,
