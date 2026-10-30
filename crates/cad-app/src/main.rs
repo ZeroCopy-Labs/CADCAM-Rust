@@ -50,6 +50,7 @@ mod cam_fly;
 mod cam_parameters;
 mod cam_rect;
 mod cam_sync;
+mod cam_timeline;
 mod cam_ui;
 mod cam_trajectory;
 mod cam_transfer;
@@ -1161,6 +1162,7 @@ fn draw_scene(
         let ViewerState {
             trajectory_view,
             trajectory,
+            program,
             view,
             cam_workspace,
             cam,
@@ -1172,6 +1174,7 @@ fn draw_scene(
             &mut selected_gizmos,
             *view,
             trajectory.as_ref(),
+            program.as_deref(),
             current,
             center,
             &cam_workspace.display,
@@ -3520,16 +3523,20 @@ fn drawing_ui(
             .trajectory_current()
             .then_some(state.derived.inputs);
         let mut rebuild = false;
+        let playback_enabled = !state.gcode_settings_open && !state.file_ui.report_open
+            && !state.performance.open && !state.cam_parameters.blocking()
+            && !state.cam_workspace.ui.settings_open;
         let rect = egui::Panel::bottom("cam_trajectory_bar")
             .resizable(false)
-            .default_size(90.0)
+            .default_size(120.0)
             .show(&mut root, |ui| {
                 let ViewerState {
                     trajectory_view,
                     trajectory,
+                    program,
                     ..
                 } = &mut *state;
-                rebuild = trajectory_view.controls(ui, trajectory.as_ref(), current);
+                rebuild = trajectory_view.controls(ui, trajectory.as_ref(), program.as_deref(), current, playback_enabled);
             })
             .response
             .rect;
@@ -4245,13 +4252,17 @@ fn drawing_ui(
         let ViewerState {
             trajectory_view,
             trajectory,
+            program,
+            cam_workspace,
             analysis,
             ..
         } = &mut *state;
         if let Some(unit_id) = trajectory_view.ui(
             context,
             trajectory.as_ref(),
+            program.as_deref(),
             current,
+            &cam_workspace.display,
             analysis,
             allow_locate,
         ) {
@@ -4283,6 +4294,14 @@ fn drawing_ui(
         state.cam_workspace.ui.settings_open = false;
     }
     cad_file::import_report_ui(context, &mut state);
+    if let Some(unit) = state.trajectory_view.take_selection() {
+        if space.mode == SpaceMode::Cam && state.derived.trajectory_current() {
+            selection.cam_selected = unit.into_iter().collect();
+        }
+    }
+    if space.mode != SpaceMode::Cam {
+        state.trajectory_view.pause();
+    }
     if !state.gcode_settings_open && !state.file_ui.report_open {
         state.performance.ui(context);
     }
@@ -6114,7 +6133,7 @@ fn open_trajectory_view(state: &mut ViewerState, selected: &BTreeSet<cam::UnitId
         return;
     }
     cam_workspace::prepare(state);
-    if state.trajectory_view.code_line().is_some() {
+    if selected.is_empty() || state.trajectory_view.current_unit().is_some_and(|id| selected.contains(&id)) {
         state.trajectory_view.open = true;
         return;
     }
@@ -6129,7 +6148,7 @@ fn open_trajectory_view(state: &mut ViewerState, selected: &BTreeSet<cam::UnitId
     {
         state
             .trajectory_view
-            .focus_order(order, state.trajectory.as_ref());
+            .focus_order(order, state.program.as_deref());
     }
     state.trajectory_view.open = true;
 }

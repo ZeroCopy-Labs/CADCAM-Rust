@@ -44,7 +44,7 @@ pub fn ui(ui: &mut egui::Ui, state: &mut ViewerState, commands: &mut Vec<Command
         view.version = version;
         view.last_line = None;
     }
-    let active = state.trajectory_view.active_line(&program);
+    let active = state.trajectory_view.code_line();
     let mut locate = false;
     ui.horizontal(|ui| {
         ui.label(format!("{} 行", program.lines.len()));

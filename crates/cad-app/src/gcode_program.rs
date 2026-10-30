@@ -75,6 +75,8 @@ pub struct ProgramLine {
 
 #[derive(Clone, Copy, Debug)]
 pub struct EmittedMove {
+    /// Zero-based physical output line.
+    pub line: usize,
     pub from: Option<MachinePose>,
     pub to: MachinePose,
     pub kind: MachineMoveKind,
@@ -231,6 +233,7 @@ impl Builder {
             };
             let step = self.program.steps.len();
             self.program.steps.push(EmittedMove {
+                line: self.program.lines.len(),
                 from: self.last_pose,
                 to,
                 kind,

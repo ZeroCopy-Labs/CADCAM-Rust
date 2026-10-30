@@ -1054,7 +1054,7 @@ pub fn execute(
                 }) {
                     state
                         .trajectory_view
-                        .focus_movement(start, state.trajectory.as_ref());
+                        .focus_movement(start, state.program.as_deref());
                 }
             }
         }
@@ -1065,14 +1065,11 @@ pub fn execute(
         }
         Command::Step(index) if state.derived.trajectory_current() => state
             .trajectory_view
-            .focus_movement(index, state.trajectory.as_ref()),
+            .focus_movement(index, state.program.as_deref()),
         Command::CodeLine(index) if ready && state.derived.trajectory_current() => {
             if let Some(program) = state.program.clone() {
                 crate::cam_workspace::prepare(state);
                 state.trajectory_view.focus_code_line(index, &program);
-                if let Some(range) = program.lines.get(index).and_then(|l| l.origin.range) {
-                    selection.cam_selected = BTreeSet::from([program.ranges[range].unit_id]);
-                }
             }
         }
         Command::Context(position, units) if ready => {

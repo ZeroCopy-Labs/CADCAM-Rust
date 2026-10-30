@@ -28,6 +28,7 @@ pub struct DisplaySettings {
     pub section_aids: bool,
     pub safe_height: bool,
     pub toolhead: bool,
+    pub tool_direction: bool,
     pub axes: bool,
 }
 
@@ -46,6 +47,7 @@ impl Default for DisplaySettings {
             section_aids: false,
             safe_height: false,
             toolhead: true,
+            tool_direction: true,
             axes: true,
         }
     }
@@ -84,6 +86,7 @@ impl DisplaySettings {
                 ui.checkbox(&mut self.safe_height, "安全高度辅助")
                     .on_hover_text("当前 A 姿态下的机床旋转安全 Z 参考框，不代表碰撞检查结果");
                 ui.checkbox(&mut self.toolhead, "刀头位置");
+                ui.checkbox(&mut self.tool_direction, "刀头方向");
                 ui.checkbox(&mut self.axes, "坐标辅助");
                 ui.separator();
                 ui.small("点选/框选原图或修正后单元；刀路、编号和辅助线只供查看。");
@@ -127,7 +130,7 @@ pub fn prepare(state: &mut ViewerState) {
     let version = valid.then_some(state.derived.inputs);
     state
         .trajectory_view
-        .prepare(state.trajectory.as_ref(), version);
+        .prepare(state.trajectory.as_ref(), state.program.as_deref(), version);
     let key = (state.load_version, state.derived.inputs, valid);
     let workspace = &mut state.cam_workspace;
     if workspace.geometry_key != Some(key) {
