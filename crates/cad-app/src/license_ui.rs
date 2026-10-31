@@ -37,7 +37,9 @@ pub fn details(ui: &mut egui::Ui, state: &mut licensing::State) {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
         }
     }
-    if let Some(key) = state.key_id() {
+    let key_id = state.key_id();
+    let has_key = key_id.is_some();
+    if let Some(key) = key_id {
         ui.add(egui::Label::new(format!("签发公钥摘要：{key}")).wrap());
     }
     ui.add_space(8.0);
@@ -49,7 +51,10 @@ pub fn details(ui: &mut egui::Ui, state: &mut licensing::State) {
     );
     ui.horizontal_wrapped(|ui| {
         if ui
-            .add_enabled(state.machine().is_ok(), egui::Button::new("导出授权申请…"))
+            .add_enabled(
+                has_key && state.machine().is_ok(),
+                egui::Button::new("导出授权申请…"),
+            )
             .clicked()
         {
             if let Some(path) = rfd::FileDialog::new()
@@ -64,7 +69,10 @@ pub fn details(ui: &mut egui::Ui, state: &mut licensing::State) {
                 };
             }
         }
-        if ui.button("导入许可证…").clicked() {
+        if ui
+            .add_enabled(has_key, egui::Button::new("导入许可证…"))
+            .clicked()
+        {
             if let Some(path) = rfd::FileDialog::new()
                 .set_title("导入本机许可证")
                 .add_filter("许可证", &["cadcam-license"])

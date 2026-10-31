@@ -357,7 +357,7 @@ fn main() {
     if !initial_path.trim().is_empty() {
         open_drawing(&mut state, &initial_path);
     }
-    let window_title = product.title(state.license.development());
+    let window_title = product.info.name.clone();
 
     App::new()
         .insert_resource(ClearColor(BACKGROUND))
@@ -2867,7 +2867,7 @@ fn drawing_ui(
         }
         let ViewerState { app_ui, license, .. } = &mut *state;
         app_ui.show(context, &mut product, license);
-        let title = product.title(license.development());
+        let title = product.info.name.clone();
         if main_window.title != title { main_window.title = title; }
         return Ok(());
     }
@@ -4496,7 +4496,7 @@ fn drawing_ui(
     {
         let ViewerState { app_ui, license, .. } = &mut *state;
         app_ui.show(context, &mut product, license);
-        let title = product.title(license.development());
+        let title = product.info.name.clone();
         if main_window.title != title { main_window.title = title; }
     }
     ui_state.pointer_over_ui = state.app_ui.open

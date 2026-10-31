@@ -81,14 +81,6 @@ impl Branding {
             "签名发行资料已验证并保存；窗口名称已更新，EXE 文件属性需重新构建后更新。".into();
         Ok(())
     }
-
-    pub fn title(&self, development: bool) -> String {
-        if development {
-            format!("{} · 开发构建（未配置授权公钥）", self.info.name)
-        } else {
-            self.info.name.clone()
-        }
-    }
 }
 
 fn verify(bytes: &[u8]) -> Result<ProductInfo, String> {

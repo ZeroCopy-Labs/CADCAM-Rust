@@ -64,22 +64,15 @@ impl Default for State {
 }
 
 impl State {
-    pub fn development(&self) -> bool {
-        cfg!(debug_assertions) && matches!(self.key, Ok(None))
-    }
-
     pub fn allowed(&self) -> bool {
-        self.development()
-            || self
+        matches!(self.key, Ok(Some(_)))
+            && self
                 .claims
                 .as_ref()
                 .is_some_and(|claims| valid_time(claims).is_ok())
     }
 
     pub fn status(&self) -> String {
-        if self.development() {
-            return "开发构建：尚未配置签发公钥，正式版不允许此状态".into();
-        }
         if let Some(claims) = &self.claims {
             return match valid_time(claims) {
                 Ok(()) => "已授权 · 完整 CAD/CAM".into(),
@@ -140,6 +133,19 @@ impl State {
     pub fn reload(&mut self) {
         self.checked = Instant::now();
         self.claims = None;
+        match &self.key {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                self.error =
+                    "本程序未配置有效签发公钥，CAD/CAM 功能已禁用；请发行人安装公钥后重新构建"
+                        .into();
+                return;
+            }
+            Err(error) => {
+                self.error = format!("签发公钥无效，CAD/CAM 功能已禁用：{error}");
+                return;
+            }
+        }
         let result = read_bounded(&license_path()).and_then(|bytes| self.verify(&bytes));
         match result {
             Ok(claims) => {
@@ -167,6 +173,9 @@ impl State {
     }
 
     pub fn export_request(&self, path: &Path) -> Result<(), String> {
+        let issuer_key_id = self
+            .key_id()
+            .ok_or_else(|| "请发行人安装有效公钥并重新构建后再导出申请".to_string())?;
         #[derive(Serialize)]
         struct Request<'a> {
             schema: u32,
@@ -183,7 +192,7 @@ impl State {
             product_id: PRODUCT_ID,
             machine_code: &machine.code,
             machine_source: machine.source,
-            issuer_key_id: self.key_id(),
+            issuer_key_id: Some(issuer_key_id),
             requested_customer: self.request_customer.trim(),
             app_version: crate::app_ui::VERSION,
         };

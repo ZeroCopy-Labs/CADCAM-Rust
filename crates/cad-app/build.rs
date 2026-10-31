@@ -9,9 +9,12 @@ fn main() {
     println!("cargo:rerun-if-changed=src/product_info.rs");
     println!("cargo:rerun-if-changed=../../resource/license-public.pem");
     println!("cargo:rerun-if-changed=src/license_key.rs");
-    let key = license_key::embedded().expect("请用授权工具安装有效的签发公钥");
-    if std::env::var("PROFILE").as_deref() != Ok("debug") && key.is_none() {
-        panic!("正式构建必须先用 tools/licensing 安装签发公钥，不能生成免授权发行版");
+    if std::env::var("PROFILE").as_deref() != Ok("debug") {
+        match license_key::embedded() {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("正式构建必须先用 tools/licensing 安装签发公钥"),
+            Err(error) => panic!("正式构建的签发公钥无效：{error}"),
+        }
     }
     let info = product_info::ProductInfo::embedded().expect("请通过 tools/publisher 修正发行信息");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
