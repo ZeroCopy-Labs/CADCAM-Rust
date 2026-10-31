@@ -49,6 +49,25 @@ public static class IssuerCrypto
             return Convert.ToHexString(SHA256.HashData(rsa.ExportSubjectPublicKeyInfo())).ToLowerInvariant();
     }
 
+    public static string PublicKeyId(string publicPem)
+    {
+        using (RSA rsa = RSA.Create())
+        {
+            rsa.ImportFromPem(publicPem);
+            return Convert.ToHexString(SHA256.HashData(rsa.ExportSubjectPublicKeyInfo())).ToLowerInvariant();
+        }
+    }
+
+    public static bool Verify(string publicPem, byte[] payload, string signature)
+    {
+        using (RSA rsa = RSA.Create())
+        {
+            rsa.ImportFromPem(publicPem);
+            return rsa.VerifyData(payload, Convert.FromBase64String(signature),
+                HashAlgorithmName.SHA256, RSASignaturePadding.Pss);
+        }
+    }
+
     public static string Sign(string encryptedPem, string password, byte[] payload)
     {
         using (RSA rsa = Open(encryptedPem, password))

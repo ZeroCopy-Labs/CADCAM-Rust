@@ -6,11 +6,11 @@
 
 | 工具 | 启动入口 | 当前能力 |
 |---|---|---|
-| 发行工具 | 双击 [publisher/启动发行工具.cmd](publisher/启动发行工具.cmd) | 图形化填写发行信息、导入/导出 JSON、保存构建默认信息、构建开发版 |
+| 发行工具 | 双击 [publisher/启动发行工具.cmd](publisher/启动发行工具.cmd) | 编辑/签名资料、开发构建、Release 客户包；见[发行说明](publisher/README.md) |
 | 授权工具 | 双击 [licensing/启动授权工具.cmd](licensing/启动授权工具.cmd) | 生成加密私钥、安装构建公钥、导入申请、签发永久/限期本机许可证；步骤见[授权说明](licensing/README.md) |
 
-发行工具需要 Windows 与 PowerShell 7（`pwsh` 在 PATH），界面使用 Windows Forms，不需要额外安装 Python 或前端环境。开发构建仍使用仓库既有 Rust/GNU 工具链。配置保存到 [resource/product.json](../resource/product.json)，重新构建后生效；旧 EXE 不会因旁边增加 JSON 就被改名。
+两个工具要求 Windows、PowerShell 7.2 或更新版本（pwsh 在 PATH），使用 Windows Forms，不需要 Python 或前端环境。默认资料保存到 [resource/product.json](../resource/product.json)，重建后更新 EXE 属性；旧 EXE 可导入签名资料更新显示名称。
 
 授权工具需要 PowerShell 7.2 或以上。首次生成密钥并安装构建公钥后再重建客户端；未配置公钥的开发构建有明确标识，Release 构建会拒绝缺少公钥的情况。私钥必须单独保存在项目之外，不发送给客户。
 
-客户 Release 打包及签名发行配置将在第三批接入发行工具，不再分散新入口。当前只完成开发版构建及静态检查，签发/激活操作由用户验收。
+发行工具统一生成签名资料、客户包和构建归档。“关于软件”中 Ctrl+Shift 单击版本文字可展开导入入口。当前完成开发构建及静态检查，GUI、签发/激活、客户打包与部署由用户验收；尚未生成生产密钥或客户包。

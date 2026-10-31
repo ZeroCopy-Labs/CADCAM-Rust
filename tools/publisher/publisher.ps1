@@ -1,10 +1,12 @@
-#Requires -Version 7.0
+#Requires -Version 7.2
 [CmdletBinding()]
 param()
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+Add-Type -Path (Join-Path $PSScriptRoot '..\licensing\IssuerCrypto.cs')
+. (Join-Path $PSScriptRoot 'operations.ps1')
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 $script:projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
@@ -58,9 +60,7 @@ function Assert-Product($Data) {
 }
 
 function Save-Product([string]$Path) {
-    $data = [ordered]@{}
-    foreach ($key in $script:fields.Keys) { $data[$key] = $script:editors[$key].Text }
-    Assert-Product $data
+    $data = Get-ProductData
     $json = ($data | ConvertTo-Json -Depth 3) + [Environment]::NewLine
     $temporaryPath = "$Path.tmp"
     try {
@@ -73,14 +73,21 @@ function Save-Product([string]$Path) {
 }
 
 $script:form = [Windows.Forms.Form]::new()
-$script:form.Text = 'CAD/CAM 发行工具 · 发行信息'
+$script:form.Text = 'CAD/CAM 发行工具'
 $script:form.StartPosition = 'CenterScreen'
-$script:form.Size = [Drawing.Size]::new(850, 740)
+$script:form.Size = [Drawing.Size]::new(900, 780)
 $script:form.MinimumSize = [Drawing.Size]::new(700, 600)
 $script:form.Font = [Drawing.Font]::new('Microsoft YaHei UI', 10)
 $iconPath = Join-Path $script:projectRoot 'resource\G.ico'
 if (Test-Path -LiteralPath $iconPath) { $script:form.Icon = [Drawing.Icon]::new($iconPath) }
 
+$tabs = [Windows.Forms.TabControl]::new()
+$tabs.Dock = 'Fill'
+$detailsTab = [Windows.Forms.TabPage]::new('发行资料')
+$releaseTab = [Windows.Forms.TabPage]::new('签名与客户包')
+$tabs.TabPages.Add($detailsTab)
+$tabs.TabPages.Add($releaseTab)
+$script:form.Controls.Add($tabs)
 $layout = [Windows.Forms.TableLayoutPanel]::new()
 $layout.Dock = 'Fill'
 $layout.Padding = [Windows.Forms.Padding]::new(16)
@@ -88,10 +95,10 @@ $layout.ColumnCount = 2
 $layout.RowCount = 9
 [void]$layout.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Absolute', 155))
 [void]$layout.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent', 100))
-$script:form.Controls.Add($layout)
+$detailsTab.Controls.Add($layout)
 
 $intro = [Windows.Forms.Label]::new()
-$intro.Text = '填写发行信息 → 保存构建信息 → 构建。程序版本由 Cargo 管理。当前为开发版，授权与客户打包将在后续批次接入。'
+$intro.Text = '先填写发行资料，再切换“签名与客户包”签名或构建客户包。程序版本由 Cargo 管理。开发构建可继续使用下方按钮。'
 $intro.Dock = 'Fill'
 $intro.AutoSize = $true
 $layout.Controls.Add($intro, 0, 0)
@@ -161,16 +168,7 @@ Add-ToolButton '保存构建信息' {
 Add-ToolButton '保存并构建开发版' {
     try {
         Save-Product $script:productPath
-        [void][IO.Directory]::CreateDirectory((Join-Path $script:projectRoot 'build'))
-        $buildScript = Join-Path $script:projectRoot 'build.ps1'
-        $pwshPath = (Get-Command pwsh -ErrorAction Stop).Source
-        $script:buildProcess = Start-Process -FilePath $pwshPath -ArgumentList @(
-            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$buildScript`""
-        ) -WorkingDirectory $script:projectRoot -WindowStyle Hidden -PassThru `
-            -RedirectStandardOutput $script:buildLog -RedirectStandardError $script:buildErrorLog
-        $actions.Enabled = $false
-        $script:status.Text = '正在构建开发版，完成后会显示结果。请勿同时在其他终端重复构建。'
-        $timer.Start()
+        Start-PublisherBuild (Join-Path $script:projectRoot 'build.ps1') '构建开发版'
     } catch { Show-ToolError $_.Exception.Message }
 }
 Add-ToolButton '查看构建日志' {
@@ -206,6 +204,7 @@ $layout.SetColumnSpan($script:status, 2)
 [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', 62))
 
 $timer = [Windows.Forms.Timer]::new()
+. (Join-Path $PSScriptRoot 'release_panel.ps1')
 $timer.Interval = 500
 $timer.Add_Tick({
     if ($script:buildProcess -and $script:buildProcess.HasExited) {
@@ -215,8 +214,14 @@ $timer.Add_Tick({
         $script:buildProcess.Dispose()
         $script:buildProcess = $null
         $actions.Enabled = $true
+        $releaseActions.Enabled = $true
         if ($code -eq 0) {
-            $script:status.Text = '构建成功：build\cargo\debug\cad-app.exe。当前构建仍为开发版。'
+            if ($script:buildKind -eq '构建客户包') {
+                try {
+                    $result = Get-Content -LiteralPath $script:releaseResult -Raw -Encoding utf8 | ConvertFrom-Json
+                    $script:status.Text = "客户包已生成：$($result.archive)；构建归档：$($result.record)"
+                } catch { $script:status.Text = '构建进程结束，但没有可用的打包结果，请查看日志。'; Show-ToolError $script:status.Text }
+            } else { $script:status.Text = '构建成功：build\cargo\debug\cad-app.exe。当前构建仍为开发版。' }
         } else {
             $script:status.Text = "构建失败（退出码 $code），请查看构建日志。"
             Show-ToolError $script:status.Text
@@ -235,6 +240,7 @@ try {
     try { Read-Product $script:productPath } catch { Show-ToolError $_.Exception.Message }
     [void]$script:form.ShowDialog()
 } finally {
+    $script:signingPassword.Clear()
     $timer.Dispose()
     $script:form.Dispose()
 }

@@ -3,6 +3,8 @@
 //! cad-core owns parsing/model data, this crate tessellates it into 2D display
 //! paths, Bevy renders them with gizmos, and egui provides the desktop UI.
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
@@ -23,6 +25,7 @@ use cad_core::{DrawingChange, DrawingEdit};
 use cad_file::open_drawing;
 
 mod app_ui;
+mod branding;
 mod cad_aids;
 mod cad_clipboard;
 mod cad_command;
@@ -309,7 +312,7 @@ struct UiState {
 }
 
 fn main() {
-    let product = product_info::ProductInfo::embedded().expect("内嵌发行信息无效");
+    let product = branding::Branding::load();
     let initial_path = env::args().nth(1).unwrap_or_default();
     let gcode_path = gcode_config_path();
     let (profile, config_message) = gcode::GCodeProfile::load_or_create(&gcode_path);
@@ -327,6 +330,7 @@ fn main() {
     if let Some(message) = config_message {
         push_message(&mut state, message);
     }
+    if !product.message.is_empty() { push_message(&mut state, product.message.clone()); }
     match cam_workspace::DisplaySettings::load() {
         Ok(display) => state.cam_workspace.display = display,
         Err(error) => push_message(&mut state, error),
@@ -353,11 +357,7 @@ fn main() {
     if !initial_path.trim().is_empty() {
         open_drawing(&mut state, &initial_path);
     }
-    let window_title = if state.license.development() {
-        format!("{} · 开发构建（未配置授权公钥）", product.name)
-    } else {
-        product.name.clone()
-    };
+    let window_title = product.title(state.license.development());
 
     App::new()
         .insert_resource(ClearColor(BACKGROUND))
@@ -380,6 +380,7 @@ fn main() {
         )
         .add_plugins(EguiPlugin::default())
         .insert_resource(state)
+        .insert_resource(product)
         .insert_resource(CameraRig::default())
         .insert_resource(SelectionState::default())
         .insert_resource(SpaceState::default())
@@ -2821,7 +2822,8 @@ fn drawing_ui(
     mut space: ResMut<SpaceState>,
     view_camera: Single<(&Camera, &GlobalTransform), With<MainCamera>>,
     mut fonts_loaded: Local<bool>,
-    mut product: Local<Option<product_info::ProductInfo>>,
+    mut product: ResMut<branding::Branding>,
+    mut main_window: Single<&mut Window, With<PrimaryWindow>>,
     mut ui_state: ResMut<UiState>,
     mut system_clipboard: ResMut<bevy_egui::EguiClipboard>,
 ) -> Result {
@@ -2837,9 +2839,6 @@ fn drawing_ui(
     install_cjk_font(context, &mut fonts_loaded);
     context.set_visuals(egui::Visuals::dark());
     state.app_ui.prepare(context);
-    let product = product.get_or_insert_with(|| {
-        product_info::ProductInfo::embedded().expect("内嵌发行信息无效")
-    });
     let help_was_open = state.app_ui.open;
     if (!state.license.allowed() || (!state.gcode_settings_open
         && !state.file_ui.report_open
@@ -2859,7 +2858,7 @@ fn drawing_ui(
         ui_state.pointer_over_ui = true;
         ui_state.canvas_rect = None;
         let has_drawing = state.drawing.is_some();
-        let (action, help) = license_ui::locked(context, product, &mut state.license, has_drawing);
+        let (action, help) = license_ui::locked(context, &product.info, &mut state.license, has_drawing);
         if help { state.app_ui.open = true; }
         match action {
             Some(license_ui::Action::SaveDrawing) => { cad_file::save_drawing(&mut state, true); }
@@ -2867,7 +2866,9 @@ fn drawing_ui(
             None => {}
         }
         let ViewerState { app_ui, license, .. } = &mut *state;
-        app_ui.show(context, product, license);
+        app_ui.show(context, &mut product, license);
+        let title = product.title(license.development());
+        if main_window.title != title { main_window.title = title; }
         return Ok(());
     }
 
@@ -4494,7 +4495,9 @@ fn drawing_ui(
         .unwrap_or(false);
     {
         let ViewerState { app_ui, license, .. } = &mut *state;
-        app_ui.show(context, product, license);
+        app_ui.show(context, &mut product, license);
+        let title = product.title(license.development());
+        if main_window.title != title { main_window.title = title; }
     }
     ui_state.pointer_over_ui = state.app_ui.open
         || help_was_open

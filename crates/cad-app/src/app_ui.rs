@@ -2,7 +2,7 @@
 use bevy::prelude::*;
 use bevy_egui::egui;
 
-use crate::product_info::ProductInfo;
+use crate::branding::Branding;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -11,6 +11,7 @@ pub struct Controls {
     pub open: bool,
     tab: usize,
     loaders_installed: bool,
+    release_open: bool,
 }
 
 impl Controls {
@@ -45,7 +46,7 @@ impl Controls {
     pub fn show(
         &mut self,
         ctx: &egui::Context,
-        product: &ProductInfo,
+        branding: &mut Branding,
         license: &mut crate::licensing::State,
     ) {
         if !self.open {
@@ -64,7 +65,7 @@ impl Controls {
             ui.horizontal(|ui| {
                 logo(ui, 40.0);
                 ui.vertical(|ui| {
-                    ui.heading(&product.name);
+                    ui.heading(&branding.info.name);
                     ui.label(format!("帮助 · 版本 {VERSION}"));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -89,7 +90,7 @@ impl Controls {
                     0 => quick_start(ui),
                     1 => cad_help(ui),
                     2 => cam_help(ui),
-                    3 => about(ui, product),
+                    3 => about(ui, branding, &mut self.release_open),
                     _ => crate::license_ui::details(ui, license),
                 });
         });
@@ -173,9 +174,14 @@ fn cam_help(ui: &mut egui::Ui) {
     ui.label("修改图纸或工艺后等待重算完成。程序提供基础校验，输出仍需结合数控系统、激光启停指令及实际机床检查。" );
 }
 
-fn about(ui: &mut egui::Ui, product: &ProductInfo) {
+fn about(ui: &mut egui::Ui, branding: &mut Branding, release_open: &mut bool) {
+    let product = &branding.info;
     ui.heading(&product.name);
-    ui.label(format!("版本 {VERSION} · Windows x64"));
+    let version = ui
+        .add(egui::Label::new(format!("版本 {VERSION} · Windows x64")).sense(egui::Sense::click()));
+    if version.clicked() && ui.input(|i| i.modifiers.ctrl && i.modifiers.shift) {
+        *release_open = !*release_open;
+    }
     if !product.description.trim().is_empty() {
         ui.label(&product.description);
     }
@@ -207,6 +213,26 @@ fn about(ui: &mut egui::Ui, product: &ProductInfo) {
             product.description,
             product.notes
         ));
+    }
+    if *release_open {
+        ui.separator();
+        ui.strong("发行配置");
+        ui.add(egui::Label::new(format!("当前来源：{}", branding.source)).wrap());
+        ui.label("从发行工具生成签名资料后导入；该入口不改变产品标识和授权。");
+        if ui.button("导入签名发行资料…").clicked() {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("导入签名发行资料")
+                .add_filter("签名发行资料", &["cadcam-branding"])
+                .pick_file()
+            {
+                if let Err(error) = branding.import(&path) {
+                    branding.message = format!("导入失败：{error}");
+                }
+            }
+        }
+        if !branding.message.is_empty() {
+            ui.add(egui::Label::new(&branding.message).wrap());
+        }
     }
 }
 
