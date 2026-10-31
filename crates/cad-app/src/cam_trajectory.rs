@@ -375,7 +375,10 @@ pub fn build_trajectory(
                     Some(unit.start_point),
                 )
             }) else {
-                continue;
+                return MachineTrajectory {
+                    error: Some(format!("加工单元 #{:016X} 的路径不连续或存在分支，无法从真实端点完整遍历，请检查连接关系",unit.unit_id.0)),
+                    ..Default::default()
+                };
             };
             if path.len() < 2 {
                 continue;
@@ -1093,7 +1096,10 @@ fn build_without_tube_section(
         for unit in &group.units {
             let Some(mut path) = oriented_unit_path_from(display, cam, unit.unit_id, unit.direction, Some(unit.start_point))
             else {
-                continue;
+                return MachineTrajectory {
+                    error: Some(format!("加工单元 #{:016X} 的路径不连续或存在分支，无法从真实端点完整遍历，请检查连接关系",unit.unit_id.0)),
+                    ..Default::default()
+                };
             };
             if path.len() < 2 {
                 continue;

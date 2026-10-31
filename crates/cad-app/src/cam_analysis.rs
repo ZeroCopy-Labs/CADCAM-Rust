@@ -1478,7 +1478,7 @@ impl CamAnalysis {
         for unit in cam.units.iter().filter(|u| !ids.contains(&u.id)) {
             let Some(points) = ordered_unit_points(display, cam, unit.id) else {
                 self.grouping_errors
-                    .push(format!("加工单元 #{:08X} 的路径不完整", unit.id.0));
+                    .push(format!("加工单元 #{:016X} 的路径不连续或存在分支，无法从真实端点完整遍历", unit.id.0));
                 loose.push(unit.id);
                 continue;
             };
@@ -2230,45 +2230,31 @@ pub(crate) fn ordered_unit_points(
     cam: &CamModel,
     unit_id: UnitId,
 ) -> Option<Vec<[f64; 3]>> {
-    let mut paths: Vec<&crate::display::DisplayPath> = display
+    let unit = cam.unit(unit_id)?;
+    let paths: Vec<_> = display
         .paths
         .iter()
         .filter(|path| cam.unit_for_entity(path.entity_id) == Some(unit_id))
         .collect();
-    if paths.is_empty() {
+    if paths.is_empty() || paths.iter().any(|path| path.points.len() < 2) {
         return None;
     }
-    let mut ordered: Vec<[f64; 3]> = paths.remove(0).points.clone();
-    while !paths.is_empty() {
-        let end = *ordered.last()?;
-        let mut best: Option<(usize, bool, f64)> = None;
-        for (index, path) in paths.iter().enumerate() {
-            let start = *path.points.first()?;
-            let last = *path.points.last()?;
-            let start_distance = distance3(end, start);
-            let end_distance = distance3(end, last);
-            let candidate = if start_distance <= end_distance {
-                (index, false, start_distance)
-            } else {
-                (index, true, end_distance)
-            };
-            if best
-                .map(|(_, _, best_distance)| candidate.2 < best_distance)
-                .unwrap_or(true)
-            {
-                best = Some(candidate);
-            }
-        }
-        let (index, reverse, distance) = best?;
-        if distance > 1.0 {
-            return None;
-        }
-        let mut points = paths.remove(index).points.clone();
+    let endpoints: Vec<_> = paths
+        .iter()
+        .map(|path| {
+            let point = |p: [f64; 3]| cad_core::model::Point3::new(p[0], p[1], p[2]);
+            (point(path.points[0]), point(*path.points.last().unwrap()))
+        })
+        .collect();
+    let traversal = crate::cam::ordered_edges(&endpoints, unit.closed)?;
+    let mut ordered = Vec::new();
+    for (index, reverse) in traversal {
+        let points = &paths[index].points;
+        let skip = usize::from(!ordered.is_empty());
         if reverse {
-            points.reverse();
-        }
-        for point in points.into_iter().skip(1) {
-            ordered.push(point);
+            ordered.extend(points.iter().rev().skip(skip).copied());
+        } else {
+            ordered.extend(points.iter().skip(skip).copied());
         }
     }
     Some(ordered)

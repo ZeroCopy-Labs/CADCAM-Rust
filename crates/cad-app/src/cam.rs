@@ -128,6 +128,53 @@ pub fn build_cam_model(document: &DrawingDocument, excluded: &BTreeSet<u32>) -> 
     }
 }
 
+/// Traverse a simple chain/loop using the same endpoint welding as unit construction.
+/// An open chain starts at a degree-one node, never at an arbitrary member's interior join.
+pub(crate) fn ordered_edges(
+    edges: &[(Point3, Point3)],
+    closed: bool,
+) -> Option<Vec<(usize, bool)>> {
+    let mut endpoints = EndpointIndex::new(JOIN_TOLERANCE);
+    let mut nodes = Vec::with_capacity(edges.len());
+    let mut adjacent: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (index, (a, b)) in edges.iter().enumerate() {
+        let (a, b) = (endpoints.intern(*a), endpoints.intern(*b));
+        nodes.push((a, b));
+        adjacent.entry(a).or_default().push(index);
+        adjacent.entry(b).or_default().push(index);
+    }
+    let ends: Vec<_> = adjacent
+        .iter()
+        .filter(|(_, edges)| edges.len() == 1)
+        .map(|(node, _)| *node)
+        .collect();
+    if adjacent.values().any(|edges| edges.len() > 2)
+        || if closed {
+            !ends.is_empty()
+        } else {
+            ends.len() != 2
+        }
+    {
+        return None;
+    }
+    let start = if closed { nodes.first()?.0 } else { ends[0] };
+    let mut node = start;
+    let mut used = vec![false; edges.len()];
+    let mut ordered = Vec::with_capacity(edges.len());
+    for _ in edges {
+        let edge = *adjacent.get(&node)?.iter().find(|edge| !used[**edge])?;
+        let (a, b) = nodes[edge];
+        let reverse = a != node;
+        node = if reverse { a } else { b };
+        used[edge] = true;
+        ordered.push((edge, reverse));
+    }
+    if closed && node != start || !closed && !ends.contains(&node) {
+        return None;
+    }
+    Some(ordered)
+}
+
 fn unit_id(members: &[u32]) -> UnitId {
     // FNV-1a over the canonical sorted member set. This keeps the identity
     // stable across reloads and independent of display indices.
