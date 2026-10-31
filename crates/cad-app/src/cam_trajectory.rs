@@ -305,6 +305,7 @@ pub fn build_trajectory(
         return MachineTrajectory::default();
     }
 
+    let surface = crate::cam_surface::Surface::new(analysis, display, cam);
     let center_y = section.center_y;
     let center_z = section.center_z;
     let radius_y = (bounds.min_y - center_y)
@@ -334,6 +335,7 @@ pub fn build_trajectory(
     let mut previous_end = config.initial_position;
     let mut previous_surface: Option<(TubeZone, f64)> = None;
     let mut corrected_sections = BTreeMap::new();
+    let mut interpolation_points = 0usize;
 
     for group in &analysis.plan.groups {
         for operation in crate::cam_fly::operations(
@@ -352,7 +354,9 @@ pub fn build_trajectory(
             if config.end_cut_correction
                 && unit.machining_cut
                 && side == EndCutSide::Section
-                && !analysis.section_for_unit(unit.unit_id).is_some_and(|face| analysis.trim_sections.contains(&face.unit_id))
+                && !analysis
+                    .section_for_unit(unit.unit_id)
+                    .is_some_and(|face| analysis.trim_sections.contains(&face.unit_id))
             {
                 return MachineTrajectory {
                     error: Some(format!(
@@ -412,36 +416,12 @@ pub fn build_trajectory(
                 }
             }
 
-            let point_poses: Vec<(f64, PoseMode)> = if unit.machining_cut {
-                // A section loop contains both straight face pieces and corner
-                // arcs. Classify every point so straight face pieces keep a
-                // fixed A angle instead of being emitted as curved motion.
-                path.iter()
-                    .map(|point| section_point_pose(*point, section))
-                    .collect()
-            } else {
-                let mode = if operation.fly.is_some_and(|p| p.stage.rectangular()) {
-                    // Rectangle recognition guarantees a planar face: keep one mapping for all links/edges.
-                    PoseMode::Rotating
-                } else {
-                    pose_mode(unit, analysis, section, cam)
-                };
-                path.iter()
-                    .map(|point| {
-                        let angle = if mode == PoseMode::Radial {
-                            radial_angle_degrees(*point, section)
-                        } else {
-                            raw_angle_degrees(unit.zone, *point, section)
-                        };
-                        (angle, mode)
-                    })
-                    .collect()
-            };
-
             let mut poses = Vec::with_capacity(path.len());
             let mut previous_a = previous_end.map(|pose| pose.a).unwrap_or(0.0);
-            for (point, (raw_angle, mode)) in path.iter().zip(point_poses.iter()) {
-                let angle = wrap_angle_180(*raw_angle + wrap_angle_180(config.a_offset_degrees));
+            for point in &path {
+                let angle = wrap_angle_180(
+                    surface.angle(*point, section) + wrap_angle_180(config.a_offset_degrees),
+                );
                 let aligned = if poses.is_empty() {
                     if operation.gap_points > 0 {
                         unwrap_angle(previous_a, angle)
@@ -451,17 +431,16 @@ pub fn build_trajectory(
                 } else {
                     unwrap_angle(previous_a, angle)
                 };
-                let pose = match mode {
-                    PoseMode::Radial => radial_pose(*point, center_y, center_z, aligned),
-                    PoseMode::Rotating => pose_from_point(*point, center_y, center_z, aligned),
-                };
-                poses.push(pose);
+                poses.push(pose_from_point(*point, center_y, center_z, aligned));
                 previous_a = aligned;
             }
             let mut cut_slopes = None;
             if wall_cut {
                 let source = &path[..source_point_count];
-                let direction = if let Some(plane) = analysis.section_for_unit(unit.unit_id).and_then(|face| face.reference_plane) {
+                let direction = if let Some(plane) = analysis
+                    .section_for_unit(unit.unit_id)
+                    .and_then(|face| face.reference_plane)
+                {
                     Ok(plane.slopes)
                 } else if unit.machining_cut {
                     section_cut_direction(source, section)
@@ -571,7 +550,13 @@ pub fn build_trajectory(
                 ));
             }
             if let Some(arc) = arc_cut_info(display, cam, unit, &poses, center_y, center_z, height)
-                .filter(|_| operation.fly.is_none() && !analysis.path_overrides.get(&unit.unit_id).is_some_and(|c|c.start.is_some()))
+                .filter(|_| {
+                    operation.fly.is_none()
+                        && !analysis
+                            .path_overrides
+                            .get(&unit.unit_id)
+                            .is_some_and(|c| c.start.is_some())
+                })
             {
                 if arc.full_circle && poses.len() >= 4 {
                     let mid = poses[arc.mid_index];
@@ -623,14 +608,24 @@ pub fn build_trajectory(
                 }
             } else {
                 for (i, pose) in poses.iter().enumerate().skip(1) {
-                    moves.push(MachineMove {
-                        kind: if i < operation.gap_points {
-                            MachineMoveKind::FlyTransfer
-                        } else {
-                            MachineMoveKind::Cutting
-                        },
-                        pose: *pose,
-                    });
+                    let kind = if i < operation.gap_points {
+                        MachineMoveKind::FlyTransfer
+                    } else {
+                        MachineMoveKind::Cutting
+                    };
+                    if let Err(error) = append_rotary_cut(
+                        &mut moves,
+                        poses[i - 1],
+                        *pose,
+                        kind,
+                        section,
+                        &mut interpolation_points,
+                    ) {
+                        return MachineTrajectory {
+                            error: Some(format!("加工单元 {}：{error}", unit.order)),
+                            ..Default::default()
+                        };
+                    }
                 }
             }
             unit_ranges.push(TrajectoryUnitRange {
@@ -661,21 +656,36 @@ pub fn build_trajectory(
 
     if config.end_cut_correction {
         // Composite faces validate the full compensated reference, never a single fragment's artificial closure.
-        for face in analysis.machining_sections.iter().filter(|face| face.reference_plane.is_some()) {
+        for face in analysis
+            .machining_sections
+            .iter()
+            .filter(|face| face.reference_plane.is_some())
+        {
             let side = analysis.end_cut_side(face.unit_id);
-            if side == EndCutSide::Section { continue; }
+            if side == EndCutSide::Section {
+                continue;
+            }
             if let Some(mut reference) = analysis.section_path(face.unit_id, display, cam) {
                 for point in &mut reference {
-                    let (angle, mode) = section_point_pose(*point, section);
-                    let angle = wrap_angle_180(angle + wrap_angle_180(config.a_offset_degrees));
-                    let pose = match mode {
-                        PoseMode::Radial => radial_pose(*point, center_y, center_z, angle),
-                        PoseMode::Rotating => pose_from_point(*point, center_y, center_z, angle),
-                    };
-                    match crate::cam_wall::end_cut_allowance(section, config.wall_thickness, *point,
-                        [pose.x,pose.y,pose.z,pose.a], face.reference_plane.unwrap().slopes, side) {
+                    let angle = wrap_angle_180(
+                        surface.angle(*point, section) + wrap_angle_180(config.a_offset_degrees),
+                    );
+                    let pose = pose_from_point(*point, center_y, center_z, angle);
+                    match crate::cam_wall::end_cut_allowance(
+                        section,
+                        config.wall_thickness,
+                        *point,
+                        [pose.x, pose.y, pose.z, pose.a],
+                        face.reference_plane.unwrap().slopes,
+                        side,
+                    ) {
                         Ok(extra) => point[0] += extra,
-                        Err(error) => return MachineTrajectory { error:Some(error), ..Default::default() },
+                        Err(error) => {
+                            return MachineTrajectory {
+                                error: Some(error),
+                                ..Default::default()
+                            }
+                        }
                     }
                 }
                 corrected_sections.insert(face.unit_id, reference);
@@ -1278,12 +1288,6 @@ fn arc_cut_info(
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PoseMode {
-    Rotating,
-    Radial,
-}
-
 /// Pair raw samples with the same corrected workpiece positions used by ordinary machining.
 /// The drag gesture stores the raw position, so later Z/config changes cannot bake in compensation.
 pub fn entry_candidates(
@@ -1293,165 +1297,118 @@ pub fn entry_candidates(
     analysis: &CamAnalysis,
     config: RotaryConfig,
 ) -> Option<Vec<([f64; 3], [f64; 3])>> {
-    let path = oriented_unit_path(display, cam, unit.unit_id, crate::cam_analysis::UnitDirection::Forward)?;
+    let path = oriented_unit_path(
+        display,
+        cam,
+        unit.unit_id,
+        crate::cam_analysis::UnitDirection::Forward,
+    )?;
     let height = analysis.z_offset(unit.unit_id, config.machining_z_offset);
     let Some(section) = analysis.tube_section.as_ref() else {
-        return Some(path.into_iter().map(|p| (p,[p[0],p[1],p[2]+height])).collect());
+        return Some(
+            path.into_iter()
+                .map(|p| (p, [p[0], p[1], p[2] + height]))
+                .collect(),
+        );
     };
     let side = analysis.end_cut_side(unit.unit_id);
     let wall = config.end_cut_correction && side != EndCutSide::Section;
     let slopes = if wall {
-        Some(if let Some(plane) = analysis.section_for_unit(unit.unit_id).and_then(|s|s.reference_plane) {
-            plane.slopes
-        } else if unit.machining_cut { section_cut_direction(&path,section).ok()? }
-        else { fit_cut_direction(&path).ok()? })
-    } else { None };
-    path.into_iter().map(|p| {
-        let (raw,mode) = if unit.machining_cut { section_point_pose(p,section) } else {
-            let mode = pose_mode(unit,analysis,section,cam);
-            (if mode==PoseMode::Radial {radial_angle_degrees(p,section)} else {raw_angle_degrees(unit.zone,p,section)},mode)
-        };
-        let angle=wrap_angle_180(raw+wrap_angle_180(config.a_offset_degrees));
-        let mut pose=match mode {
-            PoseMode::Radial=>radial_pose(p,section.center_y,section.center_z,angle),
-            PoseMode::Rotating=>pose_from_point(p,section.center_y,section.center_z,angle),
-        };
-        if let Some(slopes)=slopes {
-            pose.x+=crate::cam_wall::end_cut_allowance(section,config.wall_thickness,p,[pose.x,pose.y,pose.z,pose.a],slopes,side).ok()?;
-        }
-        pose.z+=height;
-        let corrected=crate::cam_view::workpiece([pose.x,pose.y,pose.z],pose.a,Some([section.center_y,section.center_z]));
-        Some((p,corrected))
-    }).collect()
-}
-
-fn pose_mode(
-    unit: &crate::cam_analysis::PlanUnit,
-    analysis: &CamAnalysis,
-    _section: &TubeSection,
-    cam: &CamModel,
-) -> PoseMode {
-    // A machining cut is a profile going around the tube. Its tool axis must
-    // follow the local radial normal, not a fixed owner-face angle.
-    if unit.machining_cut {
-        return PoseMode::Radial;
-    }
-    // Open paths are single straight/curved strokes. Keep one tool orientation
-    // for the whole stroke so the machine does not interpolate A while cutting.
-    if cam
-        .unit(unit.unit_id)
-        .map(|machining_unit| !machining_unit.closed)
-        .unwrap_or(false)
-    {
-        return PoseMode::Rotating;
-    }
-    let touched = analysis
-        .zone_profiles
-        .get(&unit.unit_id)
-        .map(|profile| profile.touched_zones.iter().filter(|hit| **hit).count())
-        .unwrap_or(1);
-    if touched > 2 {
-        PoseMode::Radial
-    } else {
-        PoseMode::Rotating
-    }
-}
-
-fn radial_angle_degrees(point: [f64; 3], section: &TubeSection) -> f64 {
-    let dy = point[1] - section.center_y;
-    let dz = point[2] - section.center_z;
-    dy.atan2(dz).to_degrees()
-}
-
-fn section_point_pose(point: [f64; 3], section: &TubeSection) -> (f64, PoseMode) {
-    let half_y = section.half_y();
-    let half_z = section.half_z();
-    let radius = section.corner_radius();
-    let local_y = point[1] - section.center_y;
-    let local_z = point[2] - section.center_z;
-    let tolerance = (half_y.max(half_z) * 0.01).clamp(0.01, 0.1);
-    let face_z_limit = half_z - radius + tolerance;
-    let face_y_limit = half_y - radius + tolerance;
-
-    let mut best_face: Option<(f64, f64)> = None;
-    let candidates = [
-        (half_z - local_z, 0.0, local_y.abs() <= face_y_limit),
-        (local_y - half_y, 90.0, local_z.abs() <= face_z_limit),
-        (local_z + half_z, 180.0, local_y.abs() <= face_y_limit),
-        (local_y + half_y, -90.0, local_z.abs() <= face_z_limit),
-    ];
-    for (distance, angle, in_face) in candidates {
-        if in_face && distance.abs() <= tolerance {
-            if best_face
-                .map(|(best_distance, _)| distance.abs() < best_distance)
-                .unwrap_or(true)
+        Some(
+            if let Some(plane) = analysis
+                .section_for_unit(unit.unit_id)
+                .and_then(|s| s.reference_plane)
             {
-                best_face = Some((distance.abs(), angle));
+                plane.slopes
+            } else if unit.machining_cut {
+                section_cut_direction(&path, section).ok()?
+            } else {
+                fit_cut_direction(&path).ok()?
+            },
+        )
+    } else {
+        None
+    };
+    let surface = crate::cam_surface::Surface::new(analysis, display, cam);
+    path.into_iter()
+        .map(|p| {
+            let angle =
+                wrap_angle_180(surface.angle(p, section) + wrap_angle_180(config.a_offset_degrees));
+            let mut pose = pose_from_point(p, section.center_y, section.center_z, angle);
+            if let Some(slopes) = slopes {
+                pose.x += crate::cam_wall::end_cut_allowance(
+                    section,
+                    config.wall_thickness,
+                    p,
+                    [pose.x, pose.y, pose.z, pose.a],
+                    slopes,
+                    side,
+                )
+                .ok()?;
             }
-        }
-    }
-    if let Some((_, angle)) = best_face {
-        return (angle, PoseMode::Rotating);
-    }
-
-    // Corner arcs are classified around their real corner center.
-    let sign_y = if local_y >= 0.0 { 1.0 } else { -1.0 };
-    let sign_z = if local_z >= 0.0 { 1.0 } else { -1.0 };
-    let corner_y = sign_y * (half_y - radius);
-    let corner_z = sign_z * (half_z - radius);
-    let raw_angle = (local_y - corner_y).atan2(local_z - corner_z).to_degrees();
-    (raw_angle, PoseMode::Rotating)
+            pose.z += height;
+            let corrected = crate::cam_view::workpiece(
+                [pose.x, pose.y, pose.z],
+                pose.a,
+                Some([section.center_y, section.center_z]),
+            );
+            Some((p, corrected))
+        })
+        .collect()
 }
 
-fn radial_pose(point: [f64; 3], center_y: f64, center_z: f64, angle_degrees: f64) -> MachinePose {
-    let dy = point[1] - center_y;
-    let dz = point[2] - center_z;
-    let radius = dy.hypot(dz);
-    MachinePose {
-        x: point[0],
-        y: center_y,
-        z: center_z + radius,
-        a: angle_degrees,
+/// Bound linear XYZA interpolation error against the compensated workpiece polyline.
+/// Refinement changes neither the cutting endpoints nor the minimum-height transfer policy.
+fn append_rotary_cut(
+    moves: &mut Vec<MachineMove>,
+    start: MachinePose,
+    end: MachinePose,
+    kind: MachineMoveKind,
+    section: &TubeSection,
+    extra: &mut usize,
+) -> Result<(), String> {
+    let angle = (end.a - start.a).to_radians().abs();
+    if angle < 1e-12 {
+        moves.push(MachineMove { kind, pose: end });
+        return Ok(());
     }
-}
-
-fn raw_angle_degrees(zone: TubeZone, point: [f64; 3], section: &TubeSection) -> f64 {
-    match zone {
-        TubeZone::TopFace => 0.0,
-        TubeZone::RightFace => 90.0,
-        TubeZone::BottomFace => 180.0,
-        TubeZone::LeftFace => -90.0,
-        TubeZone::TopToTopRightBoundary => 0.0,
-        TubeZone::TopRightToRightBoundary => 90.0,
-        TubeZone::RightToBottomRightBoundary => 90.0,
-        TubeZone::BottomRightToBottomBoundary => 180.0,
-        TubeZone::BottomToBottomLeftBoundary => 180.0,
-        TubeZone::BottomLeftToLeftBoundary => -90.0,
-        TubeZone::LeftToTopLeftBoundary => -90.0,
-        TubeZone::TopLeftToTopBoundary => 0.0,
-        TubeZone::TopRightCorner
-        | TubeZone::BottomRightCorner
-        | TubeZone::BottomLeftCorner
-        | TubeZone::TopLeftCorner => {
-            let (center_y, center_z) = corner_center(zone, section);
-            let dy = point[1] - section.center_y - center_y;
-            let dz = point[2] - section.center_z - center_z;
-            dy.atan2(dz).to_degrees()
-        }
+    let center = Some([section.center_y, section.center_z]);
+    let a = crate::cam_view::workpiece([start.x, start.y, start.z], start.a, center);
+    let b = crate::cam_view::workpiece([end.x, end.y, end.z], end.a, center);
+    let radius = (a[1] - section.center_y)
+        .hypot(a[2] - section.center_z)
+        .max((b[1] - section.center_y).hypot(b[2] - section.center_z));
+    let distance = (b[1] - a[1]).hypot(b[2] - a[2]);
+    let sampling = cad_core::curves::Sampling::default();
+    // ||(R(a(t))*p(t))''|| <= angle²*radius + 2*angle*||p'||; chord error <= sup/8.
+    let count = ((radius * angle * angle + 2.0 * angle * distance) / (8.0 * sampling.chord * 0.5))
+        .sqrt()
+        .max(angle / sampling.angle)
+        .ceil()
+        .max(1.0);
+    if !count.is_finite()
+        || count > 100_000.0
+        || extra.saturating_add(count as usize - 1) > 2_000_000
+    {
+        return Err("四轴切削插补超出细分预算，请检查图纸尺度或姿态".into());
     }
-}
-
-fn corner_center(zone: TubeZone, section: &TubeSection) -> (f64, f64) {
-    let half_y = section.half_y();
-    let half_z = section.half_z();
-    let radius = section.corner_radius();
-    match zone {
-        TubeZone::TopRightCorner => (half_y - radius, half_z - radius),
-        TubeZone::BottomRightCorner => (half_y - radius, -half_z + radius),
-        TubeZone::BottomLeftCorner => (-half_y + radius, -half_z + radius),
-        TubeZone::TopLeftCorner => (-half_y + radius, half_z - radius),
-        _ => (0.0, 0.0),
+    let count = count as usize;
+    *extra += count - 1;
+    for i in 1..count {
+        let t = i as f64 / count as f64;
+        let point = std::array::from_fn(|j| a[j] + t * (b[j] - a[j]));
+        moves.push(MachineMove {
+            kind,
+            pose: pose_from_point(
+                point,
+                section.center_y,
+                section.center_z,
+                start.a + t * (end.a - start.a),
+            ),
+        });
     }
+    moves.push(MachineMove { kind, pose: end });
+    Ok(())
 }
 
 fn pose_from_point(

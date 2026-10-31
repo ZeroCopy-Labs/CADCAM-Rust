@@ -1346,8 +1346,12 @@ impl CamAnalysis {
     fn rebuild_groups(&mut self, display: &DisplayData, cam: &CamModel) {
         self.groups.clear();
         self.grouping_errors.clear();
-        let anchors: BTreeSet<_> = self.machining_sections.iter().map(|s|s.unit_id).collect();
-        let ids:BTreeSet<_>=self.machining_sections.iter().flat_map(|s|s.boundary_units.iter().copied()).collect();
+        let anchors: BTreeSet<_> = self.machining_sections.iter().map(|s| s.unit_id).collect();
+        let ids: BTreeSet<_> = self
+            .machining_sections
+            .iter()
+            .flat_map(|s| s.boundary_units.iter().copied())
+            .collect();
         self.trim_sections.retain(|id| anchors.contains(id));
         self.section_pairs.retain(|(l, r)| {
             anchors.contains(l)
@@ -1357,8 +1361,17 @@ impl CamAnalysis {
         });
         let paths: BTreeMap<_, _> = anchors
             .iter()
-            .filter_map(|id| self.section_path(*id,display,cam).map(|p| (*id,p)))
+            .filter_map(|id| self.section_path(*id, display, cam).map(|p| (*id, p)))
             .collect();
+        let boundaries: BTreeMap<_, _> = paths
+            .iter()
+            .map(|(id, path)| (*id, CutBoundary::new(path)))
+            .collect();
+        let center = self
+            .tube_section
+            .as_ref()
+            .map(|s| [s.center_y, s.center_z])
+            .unwrap_or([0.0; 2]);
         for id in &anchors {
             if !paths.contains_key(id) {
                 self.grouping_errors
@@ -1377,15 +1390,21 @@ impl CamAnalysis {
             .map(|s| s.unit_id)
             .collect();
         automatic.sort_by(|l, r| {
-            paths.get(l).map(|p|p.iter().map(|v|v[0]/p.len() as f64).sum::<f64>()).unwrap_or(0.0)
-                .total_cmp(&paths.get(r).map(|p|p.iter().map(|v|v[0]/p.len() as f64).sum::<f64>()).unwrap_or(0.0))
+            boundaries
+                .get(l)
+                .map(|b| b.axis_x(center))
+                .unwrap_or(0.0)
+                .total_cmp(&boundaries.get(r).map(|b| b.axis_x(center)).unwrap_or(0.0))
                 .then_with(|| l.cmp(r))
         });
         let mut pairs = self.section_pairs.clone();
         pairs.extend(automatic.chunks_exact(2).map(|p| (p[0], p[1])));
         pairs.sort_by(|(l, _), (r, _)| {
-            paths.get(l).map(|p|p.iter().map(|v|v[0]/p.len() as f64).sum::<f64>()).unwrap_or(0.0)
-                .total_cmp(&paths.get(r).map(|p|p.iter().map(|v|v[0]/p.len() as f64).sum::<f64>()).unwrap_or(0.0))
+            boundaries
+                .get(l)
+                .map(|b| b.axis_x(center))
+                .unwrap_or(0.0)
+                .total_cmp(&boundaries.get(r).map(|b| b.axis_x(center)).unwrap_or(0.0))
         });
         for (left, right) in pairs {
             let (Some(l), Some(r)) = (paths.get(&left), paths.get(&right)) else {
@@ -1403,7 +1422,14 @@ impl CamAnalysis {
                 x_end: r.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max),
                 left_section: Some(left),
                 right_section: Some(right),
-                units: self.section_for_unit(left).unwrap().boundary_units.iter().chain(&self.section_for_unit(right).unwrap().boundary_units).copied().collect(),
+                units: self
+                    .section_for_unit(left)
+                    .unwrap()
+                    .boundary_units
+                    .iter()
+                    .chain(&self.section_for_unit(right).unwrap().boundary_units)
+                    .copied()
+                    .collect(),
                 zone_groups: Vec::new(),
             });
         }
@@ -1411,26 +1437,31 @@ impl CamAnalysis {
             for j in 0..i {
                 let (a, b) = (&self.groups[i], &self.groups[j]);
                 let (al, ar, bl, br) = (
-                    &paths[&a.left_section.unwrap()],
-                    &paths[&a.right_section.unwrap()],
-                    &paths[&b.left_section.unwrap()],
-                    &paths[&b.right_section.unwrap()],
+                    &boundaries[&a.left_section.unwrap()],
+                    &boundaries[&a.right_section.unwrap()],
+                    &boundaries[&b.left_section.unwrap()],
+                    &boundaries[&b.right_section.unwrap()],
                 );
-                if al.iter().chain(ar).chain(bl).chain(br).any(|p| {
-                    let y = p[1];
-                    let z = p[2];
-                    match (
-                        boundary_x_at(al, y, z),
-                        boundary_x_at(ar, y, z),
-                        boundary_x_at(bl, y, z),
-                        boundary_x_at(br, y, z),
-                    ) {
-                        (Some(a), Some(b), Some(c), Some(d)) => {
-                            b.min(d) - a.max(c) > JOIN_TOLERANCE
+                if al
+                    .path
+                    .iter()
+                    .chain(ar.path)
+                    .chain(bl.path)
+                    .chain(br.path)
+                    .any(|p| {
+                        match (
+                            al.x_at(p[1], p[2]),
+                            ar.x_at(p[1], p[2]),
+                            bl.x_at(p[1], p[2]),
+                            br.x_at(p[1], p[2]),
+                        ) {
+                            (Some(a), Some(b), Some(c), Some(d)) => {
+                                b.min(d) - a.max(c) > JOIN_TOLERANCE
+                            }
+                            _ => false,
                         }
-                        _ => false,
-                    }
-                }) {
+                    })
+                {
                     self.grouping_errors.push(format!(
                         "成品组 {} 与 {} 重叠，不支持自动共切",
                         j + 1,
@@ -1452,37 +1483,62 @@ impl CamAnalysis {
                 continue;
             };
             let mut owners = Vec::new();
-            let mut partial = false;
+            let mut partial = Vec::new();
             for group in &self.groups {
-                let (l, r) = (
-                    &paths[&group.left_section.unwrap()],
-                    &paths[&group.right_section.unwrap()],
-                );
-                let inside: Vec<_> = points
-                    .iter()
-                    .map(
-                        |p| match (boundary_x_at(l, p[1], p[2]), boundary_x_at(r, p[1], p[2])) {
-                            (Some(l), Some(r)) => {
-                                p[0] >= l - JOIN_TOLERANCE && p[0] <= r + JOIN_TOLERANCE
-                            }
-                            _ => false,
-                        },
-                    )
-                    .collect();
-                if !inside.is_empty() && inside.iter().all(|v| *v) {
-                    owners.push(group.id as usize);
-                } else if inside.iter().any(|v| *v) {
-                    partial = true;
+                let l = &boundaries[&group.left_section.unwrap()];
+                let r = &boundaries[&group.right_section.unwrap()];
+                let mut outside = false;
+                let mut interior = false;
+                let mut maximum_outside = 0.0_f64;
+                // Midpoints also check a crossing along a long straight segment, not just source vertices.
+                for p in points.iter().copied().chain(
+                    points
+                        .windows(2)
+                        .map(|pair| std::array::from_fn(|i| (pair[0][i] + pair[1][i]) * 0.5)),
+                ) {
+                    let (Some(left), Some(right)) = (l.x_at(p[1], p[2]), r.x_at(p[1], p[2])) else {
+                        outside = true;
+                        continue;
+                    };
+                    let tolerance = l
+                        .tolerance
+                        .max(r.tolerance)
+                        .min(((right - left) * 0.1).max(0.0));
+                    let clearance = (p[0] - left).min(right - p[0]);
+                    outside |= clearance < -tolerance;
+                    interior |= clearance > tolerance;
+                    maximum_outside = maximum_outside.max(-clearance);
+                }
+                if outside && !interior {
+                    interior = points
+                        .windows(2)
+                        .any(|pair| l.segment_enters(r, pair[0], pair[1]));
+                }
+                if !outside {
+                    owners.push((group.id as usize, interior));
+                } else if interior {
+                    partial.push((group.id, maximum_outside));
                 }
             }
-            if owners.len() == 1 && !partial {
-                self.groups[owners[0]].units.push(unit.id);
+            // A unique complete owner wins over another group's boundary contact.
+            let strict: Vec<_> = owners.iter().filter(|(_, interior)| *interior).collect();
+            let owner = if owners.len() == 1 {
+                Some(owners[0].0)
+            } else if strict.len() == 1 {
+                Some(strict[0].0)
             } else {
-                if partial || owners.len() > 1 {
+                None
+            };
+            if let Some(owner) = owner {
+                self.groups[owner].units.push(unit.id);
+            } else {
+                if owners.len() > 1 {
                     self.grouping_errors.push(format!(
-                        "加工单元 #{:08X} 跨越成品边界或归属不唯一",
+                        "加工单元 #{:016X} 同时归属多个成品组，请核对端面配对",
                         unit.id.0
                     ));
+                } else if let Some((group, amount)) = partial.first() {
+                    self.grouping_errors.push(format!("加工单元 #{:016X} 实际跨越成品组 {} 边界（最大超出 {:.4} mm），请核对轮廓或端面配对",unit.id.0,group+1,amount));
                 }
                 loose.push(unit.id);
             }
@@ -1822,36 +1878,109 @@ impl CamAnalysis {
     }
 }
 
-pub fn boundary_x_at(path: &[[f64; 3]], y: f64, z: f64) -> Option<f64> {
-    if path.len() < 2 {
-        return None;
-    }
-    let mut best = None;
-    for i in 0..path.len() {
-        let (a, b) = (path[i], path[(i + 1) % path.len()]);
-        let (dy, dz) = (b[1] - a[1], b[2] - a[2]);
-        let length = dy * dy + dz * dz;
-        if length <= 1.0e-18 {
-            continue;
+/// Cache a true planar boundary once. Nearest-YZ interpolation is only a fallback for bent ends.
+struct CutBoundary<'a> {
+    path: &'a [[f64; 3]],
+    plane: Option<crate::cam_end::Plane>,
+    tolerance: f64,
+}
+
+impl<'a> CutBoundary<'a> {
+    fn new(path: &'a [[f64; 3]]) -> Self {
+        let plane = crate::cam_end::Plane::fit(path).ok().filter(|plane| {
+            path.iter()
+                .all(|p| (plane.x(p[1], p[2]) - p[0]).abs() <= JOIN_TOLERANCE)
+        });
+        let slope = plane
+            .map(|p| p.slopes[0].hypot(p.slopes[1]))
+            .unwrap_or_else(|| {
+                path.windows(2)
+                    .filter_map(|p| {
+                        let distance = (p[1][1] - p[0][1]).hypot(p[1][2] - p[0][2]);
+                        (distance > 1e-9).then(|| (p[1][0] - p[0][0]).abs() / distance)
+                    })
+                    .fold(0.0, f64::max)
+            });
+        Self {
+            path,
+            plane,
+            tolerance: JOIN_TOLERANCE + cad_core::curves::Sampling::default().chord * (1.0 + slope),
         }
-        let t = (((y - a[1]) * dy + (z - a[2]) * dz) / length).clamp(0.0, 1.0);
-        let distance = (y - a[1] - t * dy).hypot(z - a[2] - t * dz);
-        if best.is_none_or(|(d, _)| distance < d) {
-            best = Some((distance, a[0] + t * (b[0] - a[0])));
+    }
+    fn axis_x(&self, center: [f64; 2]) -> f64 {
+        if let Some(plane) = self.plane {
+            return plane.x(center[0], center[1]);
+        }
+        let (sum, length) = self.path.windows(2).fold((0.0, 0.0), |(sum, length), p| {
+            let d = distance3(p[0], p[1]);
+            (sum + (p[0][0] + p[1][0]) * 0.5 * d, length + d)
+        });
+        if length > 1e-9 {
+            sum / length
+        } else {
+            self.path.first().map(|p| p[0]).unwrap_or(0.0)
         }
     }
-    best.map(|(_, x)| x)
+    // Planar boundaries permit exact clipping of long segments whose endpoints both lie outside.
+    fn segment_enters(&self, right: &Self, a: [f64; 3], b: [f64; 3]) -> bool {
+        let (Some(left), Some(right_plane)) = (self.plane, right.plane) else {
+            return false;
+        };
+        let margins = |p: [f64; 3]| [p[0] - left.x(p[1], p[2]), right_plane.x(p[1], p[2]) - p[0]];
+        let (a, b) = (margins(a), margins(b));
+        let tolerance = self
+            .tolerance
+            .max(right.tolerance)
+            .min(((a[0] + a[1]).min(b[0] + b[1]) * 0.1).max(0.0));
+        let (mut start, mut end) = (0.0_f64, 1.0_f64);
+        for i in 0..2 {
+            let slope = b[i] - a[i];
+            if slope.abs() < 1e-12 {
+                if a[i] <= tolerance {
+                    return false;
+                }
+            } else if slope > 0.0 {
+                start = start.max((tolerance - a[i]) / slope);
+            } else {
+                end = end.min((tolerance - a[i]) / slope);
+            }
+        }
+        end - start > 1e-9
+    }
+    fn x_at(&self, y: f64, z: f64) -> Option<f64> {
+        if let Some(plane) = self.plane {
+            return Some(plane.x(y, z));
+        }
+        let path = self.path;
+        if path.len() < 2 {
+            return None;
+        }
+        let mut best = None;
+        for i in 0..path.len() {
+            let (a, b) = (path[i], path[(i + 1) % path.len()]);
+            let (dy, dz) = (b[1] - a[1], b[2] - a[2]);
+            let length = dy * dy + dz * dz;
+            if length <= 1.0e-18 {
+                continue;
+            }
+            let t = (((y - a[1]) * dy + (z - a[2]) * dz) / length).clamp(0.0, 1.0);
+            let distance = (y - a[1] - t * dy).hypot(z - a[2] - t * dz);
+            if best.is_none_or(|(d, _)| distance < d) {
+                best = Some((distance, a[0] + t * (b[0] - a[0])));
+            }
+        }
+        best.map(|(_, x)| x)
+    }
 }
 
 pub fn check_boundary_pair(left: &[[f64; 3]], right: &[[f64; 3]]) -> Result<(), String> {
     if left.len() < 3 || right.len() < 3 {
         return Err("断面采样不足".to_string());
     }
+    let l = CutBoundary::new(left);
+    let r = CutBoundary::new(right);
     for p in left.iter().chain(right) {
-        match (
-            boundary_x_at(left, p[1], p[2]),
-            boundary_x_at(right, p[1], p[2]),
-        ) {
+        match (l.x_at(p[1], p[2]), r.x_at(p[1], p[2])) {
             (Some(l), Some(r)) if l.is_finite() && r.is_finite() && r - l > JOIN_TOLERANCE => {}
             _ => return Err("左右断面顺序颠倒、相交或间距不足".to_string()),
         }

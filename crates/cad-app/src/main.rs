@@ -57,6 +57,7 @@ mod cam_sync;
 mod cam_setup;
 mod cam_end;
 mod cam_manual;
+mod cam_surface;
 mod cam_timeline;
 mod cam_toolhead;
 mod cam_ui;
