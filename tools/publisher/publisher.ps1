@@ -1,0 +1,240 @@
+#Requires -Version 7.0
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+$script:projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+$script:productPath = Join-Path $script:projectRoot 'resource\product.json'
+$script:buildProcess = $null
+$script:buildLog = Join-Path $script:projectRoot 'build\publisher-build.log'
+$script:buildErrorLog = Join-Path $script:projectRoot 'build\publisher-build-error.log'
+$script:fields = [ordered]@{
+    name = @{ Label = '软件名称'; Limit = 80; Multi = $false }
+    publisher = @{ Label = '发行方'; Limit = 120; Multi = $false }
+    contact = @{ Label = '技术支持联系方式'; Limit = 300; Multi = $false }
+    website = @{ Label = '网站'; Limit = 300; Multi = $false }
+    description = @{ Label = '产品简介'; Limit = 1000; Multi = $true }
+    notes = @{ Label = '自定义说明'; Limit = 4000; Multi = $true }
+}
+$script:editors = @{}
+
+function Show-ToolError([string]$Message) {
+    [void][Windows.Forms.MessageBox]::Show($script:form, $Message, '发行工具', 'OK', 'Error')
+}
+
+function Read-Product([string]$Path) {
+    $data = Get-Content -LiteralPath $Path -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+    if ($data -isnot [System.Collections.IDictionary]) { throw '发行信息必须是 JSON 对象。' }
+    foreach ($key in $data.Keys) {
+        if (-not $script:fields.Contains($key)) { throw "不支持的字段：$key" }
+    }
+    foreach ($key in $script:fields.Keys) {
+        if (-not $data.ContainsKey($key) -or $data[$key] -isnot [string]) {
+            throw "缺少或无效的字段：$key"
+        }
+    }
+    Assert-Product $data
+    # Validate the whole document before replacing any visible draft.
+    foreach ($key in $script:fields.Keys) { $script:editors[$key].Text = $data[$key] }
+    $script:status.Text = "已读取：$Path。保存构建信息后，重新构建生效。"
+}
+
+function Assert-Product($Data) {
+    if ([string]::IsNullOrWhiteSpace($Data['name'])) { throw '软件名称不能为空。' }
+    foreach ($key in $script:fields.Keys) {
+        $field = $script:fields[$key]
+        $value = $Data[$key]
+        if ($value.Contains([char]0) -or $value.Length -gt $field.Limit) {
+            throw "$($field.Label)不能包含空字符，且不能超过 $($field.Limit) 个字符。"
+        }
+    }
+    if ($Data['name'] -match '[\r\n]' -or $Data['publisher'] -match '[\r\n]') {
+        throw '软件名称和发行方不能换行。'
+    }
+}
+
+function Save-Product([string]$Path) {
+    $data = [ordered]@{}
+    foreach ($key in $script:fields.Keys) { $data[$key] = $script:editors[$key].Text }
+    Assert-Product $data
+    $json = ($data | ConvertTo-Json -Depth 3) + [Environment]::NewLine
+    $temporaryPath = "$Path.tmp"
+    try {
+        [IO.File]::WriteAllText($temporaryPath, $json, [Text.UTF8Encoding]::new($false))
+        [IO.File]::Move($temporaryPath, $Path, $true)
+    } finally {
+        if (Test-Path -LiteralPath $temporaryPath) { Remove-Item -LiteralPath $temporaryPath }
+    }
+    $script:status.Text = "已保存：$Path。重新构建后，标题、帮助和 EXE 属性同步更新。"
+}
+
+$script:form = [Windows.Forms.Form]::new()
+$script:form.Text = 'CAD/CAM 发行工具 · 发行信息'
+$script:form.StartPosition = 'CenterScreen'
+$script:form.Size = [Drawing.Size]::new(850, 740)
+$script:form.MinimumSize = [Drawing.Size]::new(700, 600)
+$script:form.Font = [Drawing.Font]::new('Microsoft YaHei UI', 10)
+$iconPath = Join-Path $script:projectRoot 'resource\G.ico'
+if (Test-Path -LiteralPath $iconPath) { $script:form.Icon = [Drawing.Icon]::new($iconPath) }
+
+$layout = [Windows.Forms.TableLayoutPanel]::new()
+$layout.Dock = 'Fill'
+$layout.Padding = [Windows.Forms.Padding]::new(16)
+$layout.ColumnCount = 2
+$layout.RowCount = 9
+[void]$layout.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Absolute', 155))
+[void]$layout.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent', 100))
+$script:form.Controls.Add($layout)
+
+$intro = [Windows.Forms.Label]::new()
+$intro.Text = '填写发行信息 → 保存构建信息 → 构建。程序版本由 Cargo 管理。当前为开发版，授权与客户打包将在后续批次接入。'
+$intro.Dock = 'Fill'
+$intro.AutoSize = $true
+$layout.Controls.Add($intro, 0, 0)
+$layout.SetColumnSpan($intro, 2)
+[void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', 62))
+
+$row = 1
+foreach ($key in $script:fields.Keys) {
+    $field = $script:fields[$key]
+    $label = [Windows.Forms.Label]::new()
+    $label.Text = $field.Label
+    $label.Dock = 'Fill'
+    $label.TextAlign = 'MiddleLeft'
+    $layout.Controls.Add($label, 0, $row)
+    $editor = [Windows.Forms.TextBox]::new()
+    $editor.Dock = 'Fill'
+    $editor.Multiline = $field.Multi
+    $editor.MaxLength = $field.Limit
+    if ($field.Multi) { $editor.AcceptsReturn = $true; $editor.ScrollBars = 'Vertical' }
+    $layout.Controls.Add($editor, 1, $row)
+    $script:editors[$key] = $editor
+    if ($field.Multi) {
+        [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent', 50))
+    } else {
+        [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', 42))
+    }
+    $row++
+}
+
+$actions = [Windows.Forms.FlowLayoutPanel]::new()
+$actions.Dock = 'Fill'
+$actions.WrapContents = $true
+$layout.Controls.Add($actions, 0, 7)
+$layout.SetColumnSpan($actions, 2)
+[void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', 94))
+
+function Add-ToolButton([string]$Text, [scriptblock]$Action) {
+    $button = [Windows.Forms.Button]::new()
+    $button.Text = $Text
+    $button.AutoSize = $true
+    $button.Height = 34
+    $button.Padding = [Windows.Forms.Padding]::new(8, 0, 8, 0)
+    $button.Add_Click($Action)
+    $actions.Controls.Add($button)
+}
+
+Add-ToolButton '导入资料…' {
+    $dialog = [Windows.Forms.OpenFileDialog]::new()
+    $dialog.Filter = '发行信息 (*.json)|*.json'
+    if ($dialog.ShowDialog($script:form) -eq 'OK') {
+        try { Read-Product $dialog.FileName } catch { Show-ToolError $_.Exception.Message }
+    }
+    $dialog.Dispose()
+}
+Add-ToolButton '导出资料…' {
+    $dialog = [Windows.Forms.SaveFileDialog]::new()
+    $dialog.Filter = '发行信息 (*.json)|*.json'
+    $dialog.FileName = 'product.json'
+    if ($dialog.ShowDialog($script:form) -eq 'OK') {
+        try { Save-Product $dialog.FileName } catch { Show-ToolError $_.Exception.Message }
+    }
+    $dialog.Dispose()
+}
+Add-ToolButton '保存构建信息' {
+    try { Save-Product $script:productPath } catch { Show-ToolError $_.Exception.Message }
+}
+Add-ToolButton '保存并构建开发版' {
+    try {
+        Save-Product $script:productPath
+        [void][IO.Directory]::CreateDirectory((Join-Path $script:projectRoot 'build'))
+        $buildScript = Join-Path $script:projectRoot 'build.ps1'
+        $pwshPath = (Get-Command pwsh -ErrorAction Stop).Source
+        $script:buildProcess = Start-Process -FilePath $pwshPath -ArgumentList @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$buildScript`""
+        ) -WorkingDirectory $script:projectRoot -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput $script:buildLog -RedirectStandardError $script:buildErrorLog
+        $actions.Enabled = $false
+        $script:status.Text = '正在构建开发版，完成后会显示结果。请勿同时在其他终端重复构建。'
+        $timer.Start()
+    } catch { Show-ToolError $_.Exception.Message }
+}
+Add-ToolButton '查看构建日志' {
+    try {
+        $text = ''
+        foreach ($path in @($script:buildLog, $script:buildErrorLog)) {
+            if (Test-Path -LiteralPath $path) { $text += [IO.File]::ReadAllText($path) + "`r`n" }
+        }
+        if (-not $text) { $text = '尚无构建日志。' }
+        $logForm = [Windows.Forms.Form]::new()
+        $logForm.Text = '构建日志'
+        $logForm.Size = [Drawing.Size]::new(850, 600)
+        $logForm.StartPosition = 'CenterParent'
+        $box = [Windows.Forms.TextBox]::new()
+        $box.Dock = 'Fill'
+        $box.Multiline = $true
+        $box.ReadOnly = $true
+        $box.ScrollBars = 'Both'
+        $box.WordWrap = $false
+        $box.Text = $text
+        $logForm.Controls.Add($box)
+        [void]$logForm.ShowDialog($script:form)
+        $logForm.Dispose()
+    } catch { Show-ToolError $_.Exception.Message }
+}
+
+$script:status = [Windows.Forms.Label]::new()
+$script:status.Dock = 'Fill'
+$script:status.AutoEllipsis = $true
+$script:status.Text = '准备就绪'
+$layout.Controls.Add($script:status, 0, 8)
+$layout.SetColumnSpan($script:status, 2)
+[void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', 62))
+
+$timer = [Windows.Forms.Timer]::new()
+$timer.Interval = 500
+$timer.Add_Tick({
+    if ($script:buildProcess -and $script:buildProcess.HasExited) {
+        $timer.Stop()
+        $script:buildProcess.WaitForExit()
+        $code = $script:buildProcess.ExitCode
+        $script:buildProcess.Dispose()
+        $script:buildProcess = $null
+        $actions.Enabled = $true
+        if ($code -eq 0) {
+            $script:status.Text = '构建成功：build\cargo\debug\cad-app.exe。当前构建仍为开发版。'
+        } else {
+            $script:status.Text = "构建失败（退出码 $code），请查看构建日志。"
+            Show-ToolError $script:status.Text
+        }
+    }
+})
+$script:form.Add_FormClosing({
+    param($sender, $eventArgs)
+    if ($script:buildProcess -and -not $script:buildProcess.HasExited) {
+        $eventArgs.Cancel = $true
+        [void][Windows.Forms.MessageBox]::Show($script:form, '构建仍在进行，请等待结束后关闭工具。', '发行工具')
+    }
+})
+
+try {
+    try { Read-Product $script:productPath } catch { Show-ToolError $_.Exception.Message }
+    [void]$script:form.ShowDialog()
+} finally {
+    $timer.Dispose()
+    $script:form.Dispose()
+}

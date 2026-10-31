@@ -22,6 +22,7 @@ use bevy_egui::{egui, EguiContexts, EguiPlugin, EguiPrimaryContextPass};
 use cad_core::{DrawingChange, DrawingEdit};
 use cad_file::open_drawing;
 
+mod app_ui;
 mod cad_aids;
 mod cad_clipboard;
 mod cad_command;
@@ -61,6 +62,7 @@ mod cam_workspace;
 mod display;
 mod gcode;
 mod gcode_program;
+mod product_info;
 
 const BACKGROUND: Color = Color::srgb(0.035, 0.045, 0.060);
 const RECENT_LIMIT: usize = 10;
@@ -78,6 +80,7 @@ const CAD_HOVER_COLOR: Color = Color::srgb(1.0, 0.745, 0.255);
 /// Everything the viewer keeps after a drawing is loaded.
 #[derive(Resource, Default)]
 struct ViewerState {
+    app_ui: app_ui::Controls,
     drawing: Option<cad_core::EditableDrawing>,
     tasks: cad_jobs::Tasks,
     performance: cad_performance::Performance,
@@ -301,6 +304,7 @@ struct UiState {
 }
 
 fn main() {
+    let product = product_info::ProductInfo::embedded().expect("内嵌发行信息无效");
     let initial_path = env::args().nth(1).unwrap_or_default();
     let gcode_path = gcode_config_path();
     let (profile, config_message) = gcode::GCodeProfile::load_or_create(&gcode_path);
@@ -356,7 +360,7 @@ fn main() {
                 .set(WindowPlugin {
                     close_when_requested: false,
                     primary_window: Some(Window {
-                        title: "CAD/CAM — Bevy Viewer".to_string(),
+                        title: product.name.clone(),
                         resolution: (1280, 800).into(),
                         window_theme: Some(WindowTheme::Dark),
                         ..default()
@@ -376,6 +380,7 @@ fn main() {
         .init_gizmo_group::<MajorGridGizmos>()
         .init_gizmo_group::<MinorGridGizmos>()
         .add_systems(Startup, (setup_camera, configure_gizmos, cam_toolhead::setup))
+        .add_systems(Update, app_ui::install_window_icon)
         .add_systems(
             Update,
             (
@@ -456,7 +461,8 @@ fn push_message(state: &mut ViewerState, message: impl Into<String>) {
 }
 
 fn cad_command_input_suspended(state: &ViewerState) -> bool {
-    state.gcode_settings_open
+    state.app_ui.open
+        || state.gcode_settings_open
         || state.file_ui.report_open
         || state.performance.open
         || state.cad_workspace.drafting_menu_open
@@ -1332,6 +1338,7 @@ fn selection_input(
     };
     let context = contexts.ctx_mut()?;
     let ui_active = ui_state.pointer_over_ui
+        || state.app_ui.open
         || state.cam_workspace.menu_open
         || state.cam_parameters.blocking()
         || state.cam_workspace.ui.settings_open
@@ -2796,6 +2803,7 @@ fn drawing_ui(
     mut space: ResMut<SpaceState>,
     view_camera: Single<(&Camera, &GlobalTransform), With<MainCamera>>,
     mut fonts_loaded: Local<bool>,
+    mut product: Local<Option<product_info::ProductInfo>>,
     mut ui_state: ResMut<UiState>,
     mut system_clipboard: ResMut<bevy_egui::EguiClipboard>,
 ) -> Result {
@@ -2807,6 +2815,23 @@ fn drawing_ui(
     let pointer_was_over_ui = ui_state.pointer_over_ui;
     install_cjk_font(context, &mut fonts_loaded);
     context.set_visuals(egui::Visuals::dark());
+    state.app_ui.prepare(context);
+    let product = product.get_or_insert_with(|| {
+        product_info::ProductInfo::embedded().expect("内嵌发行信息无效")
+    });
+    let help_was_open = state.app_ui.open;
+    if !state.gcode_settings_open
+        && !state.file_ui.report_open
+        && !state.performance.open
+        && !state.cam_parameters.blocking()
+        && !state.cam_workspace.ui.settings_open
+        && context.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1))
+    {
+        state.app_ui.open = true;
+    }
+    if state.app_ui.open {
+        state.trajectory_view.pause();
+    }
 
     let mut command_request = None;
     let mut cam_commands = Vec::new();
@@ -3001,7 +3026,8 @@ fn drawing_ui(
     let mut close_drawing = false;
     let mut recover_drawing = false;
     let mut open_dialog = false;
-    if !state.gcode_settings_open
+    if !state.app_ui.open
+        && !state.gcode_settings_open
         && !state.file_ui.report_open
         && !context.egui_wants_keyboard_input()
     {
@@ -3099,8 +3125,13 @@ fn drawing_ui(
             .max_rect(context.viewport_rect()),
     );
 
+    if state.app_ui.open {
+        root.disable();
+    }
+
     let menu_panel = egui::Panel::top("menu_bar").show(&mut root, |ui| {
         ui.horizontal_wrapped(|ui| {
+            app_ui::logo(ui, 22.0);
             ui.menu_button("文件", |ui| {
                 if ui
                     .add_enabled(
@@ -3420,6 +3451,7 @@ fn drawing_ui(
             if ui.button("G代码配置").clicked() {
                 state.gcode_settings_open = true;
             }
+            state.app_ui.menu(ui);
             ui.separator();
             let old_mode = space.mode;
             space_switch_ui(ui, &mut space, &mut selection, &state.cam);
@@ -3523,7 +3555,7 @@ fn drawing_ui(
         dynamic_input.sync(cad_command, command_input);
     }
     let status_rect = if space.mode == SpaceMode::Cad {
-        let enabled = !state.gcode_settings_open
+        let enabled = !state.app_ui.open && !state.gcode_settings_open
             && !state.file_ui.report_open
             && !state.performance.open
             && state.cad_workspace.context.is_none();
@@ -3571,7 +3603,7 @@ fn drawing_ui(
             .trajectory_current()
             .then_some(state.derived.inputs);
         let mut rebuild = false;
-        let playback_enabled = !state.gcode_settings_open && !state.file_ui.report_open
+        let playback_enabled = !state.app_ui.open && !state.gcode_settings_open && !state.file_ui.report_open
             && !state.performance.open && !state.cam_parameters.blocking()
             && !state.cam_workspace.ui.settings_open;
         let rect = egui::Panel::bottom("cam_trajectory_bar")
@@ -4283,12 +4315,15 @@ fn drawing_ui(
             }
         }
     }
-    view_cube_ui(context, &mut camera, canvas_rect);
+    if !state.app_ui.open {
+        view_cube_ui(context, &mut camera, canvas_rect);
+    }
 
     if state.gcode_settings_open {
         gcode_settings_ui(context, &mut state);
     }
     if space.mode == SpaceMode::Cam
+        && !state.app_ui.open
         && !state.gcode_settings_open
         && !state.file_ui.report_open
         && !state.performance.open
@@ -4314,10 +4349,11 @@ fn drawing_ui(
     if space.mode != SpaceMode::Cam {
         state.trajectory_view.pause();
     }
-    if !state.gcode_settings_open && !state.file_ui.report_open {
+    if !state.app_ui.open && !state.gcode_settings_open && !state.file_ui.report_open {
         state.performance.ui(context);
     }
     if space.mode == SpaceMode::Cad
+        && !state.app_ui.open
         && !state.gcode_settings_open
         && !state.file_ui.report_open
         && !state.performance.open
@@ -4354,6 +4390,7 @@ fn drawing_ui(
         }
     }
     if space.mode == SpaceMode::Cad
+        && !state.app_ui.open
         && !state.gcode_settings_open
         && !state.file_ui.report_open
         && !state.performance.open
@@ -4417,7 +4454,10 @@ fn drawing_ui(
                 || progress_rect.contains(position)
         })
         .unwrap_or(false);
-    ui_state.pointer_over_ui = state.gcode_settings_open
+    state.app_ui.show(context, product);
+    ui_state.pointer_over_ui = state.app_ui.open
+        || help_was_open
+        || state.gcode_settings_open
         || state.file_ui.report_open
         || drafting_menu_was_open
         || cam_display_menu_was_open
