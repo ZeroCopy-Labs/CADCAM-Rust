@@ -1017,6 +1017,9 @@ pub fn execute(
     context: &egui::Context,
     command: Command,
 ) {
+    if !crate::licensing::require(state) {
+        return;
+    }
     let ready = state.derived.sources_current();
     match command {
         Command::Analysis(action) if ready => {

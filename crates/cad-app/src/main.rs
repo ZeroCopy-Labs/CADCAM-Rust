@@ -63,6 +63,10 @@ mod display;
 mod gcode;
 mod gcode_program;
 mod product_info;
+mod license_key;
+mod license_machine;
+mod license_ui;
+mod licensing;
 
 const BACKGROUND: Color = Color::srgb(0.035, 0.045, 0.060);
 const RECENT_LIMIT: usize = 10;
@@ -81,6 +85,7 @@ const CAD_HOVER_COLOR: Color = Color::srgb(1.0, 0.745, 0.255);
 #[derive(Resource, Default)]
 struct ViewerState {
     app_ui: app_ui::Controls,
+    license: licensing::State,
     drawing: Option<cad_core::EditableDrawing>,
     tasks: cad_jobs::Tasks,
     performance: cad_performance::Performance,
@@ -348,6 +353,11 @@ fn main() {
     if !initial_path.trim().is_empty() {
         open_drawing(&mut state, &initial_path);
     }
+    let window_title = if state.license.development() {
+        format!("{} · 开发构建（未配置授权公钥）", product.name)
+    } else {
+        product.name.clone()
+    };
 
     App::new()
         .insert_resource(ClearColor(BACKGROUND))
@@ -360,7 +370,7 @@ fn main() {
                 .set(WindowPlugin {
                     close_when_requested: false,
                     primary_window: Some(Window {
-                        title: product.name.clone(),
+                        title: window_title,
                         resolution: (1280, 800).into(),
                         window_theme: Some(WindowTheme::Dark),
                         ..default()
@@ -461,7 +471,8 @@ fn push_message(state: &mut ViewerState, message: impl Into<String>) {
 }
 
 fn cad_command_input_suspended(state: &ViewerState) -> bool {
-    state.app_ui.open
+    !state.license.allowed()
+        || state.app_ui.open
         || state.gcode_settings_open
         || state.file_ui.report_open
         || state.performance.open
@@ -501,6 +512,9 @@ fn submit_command(
     mode: SpaceMode,
     raw: &str,
 ) {
+    if !licensing::require(state) {
+        return;
+    }
     let submission = cad_command_submission(state, raw);
     let command = submission.as_str();
     let upper = command.to_uppercase();
@@ -1338,6 +1352,7 @@ fn selection_input(
     };
     let context = contexts.ctx_mut()?;
     let ui_active = ui_state.pointer_over_ui
+        || !state.license.allowed()
         || state.app_ui.open
         || state.cam_workspace.menu_open
         || state.cam_parameters.blocking()
@@ -2061,6 +2076,9 @@ struct CamAnalysisUiAction {
 }
 
 fn apply_cam_analysis(state: &mut ViewerState, cam_action: CamAnalysisUiAction) {
+    if !licensing::require(state) {
+        return;
+    }
     let before = cam_parameters::snapshot(state);
     let label = if cam_action.batch_sections.is_some() {
         "批量指定/取消加工断面"
@@ -2809,7 +2827,10 @@ fn drawing_ui(
 ) -> Result {
     let (view_camera, view_transform) = view_camera.into_inner();
     let context = contexts.ctx_mut()?;
-    cam_parameters::maintain(&mut state);
+    state.license.refresh_if_due();
+    if state.license.allowed() {
+        cam_parameters::maintain(&mut state);
+    }
     let drafting_menu_was_open = state.cad_workspace.drafting_menu_open;
     let cam_display_menu_was_open = state.cam_workspace.menu_open;
     let pointer_was_over_ui = ui_state.pointer_over_ui;
@@ -2820,17 +2841,34 @@ fn drawing_ui(
         product_info::ProductInfo::embedded().expect("内嵌发行信息无效")
     });
     let help_was_open = state.app_ui.open;
-    if !state.gcode_settings_open
+    if (!state.license.allowed() || (!state.gcode_settings_open
         && !state.file_ui.report_open
         && !state.performance.open
         && !state.cam_parameters.blocking()
-        && !state.cam_workspace.ui.settings_open
+        && !state.cam_workspace.ui.settings_open))
         && context.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1))
     {
         state.app_ui.open = true;
     }
     if state.app_ui.open {
         state.trajectory_view.pause();
+    }
+    if !state.license.allowed() {
+        state.trajectory_view.pause();
+        state.dynamic_input.suspend();
+        ui_state.pointer_over_ui = true;
+        ui_state.canvas_rect = None;
+        let has_drawing = state.drawing.is_some();
+        let (action, help) = license_ui::locked(context, product, &mut state.license, has_drawing);
+        if help { state.app_ui.open = true; }
+        match action {
+            Some(license_ui::Action::SaveDrawing) => { cad_file::save_drawing(&mut state, true); }
+            Some(license_ui::Action::SaveProject) => { cad_project::save(&mut state, true); }
+            None => {}
+        }
+        let ViewerState { app_ui, license, .. } = &mut *state;
+        app_ui.show(context, product, license);
+        return Ok(());
     }
 
     let mut command_request = None;
@@ -4454,7 +4492,10 @@ fn drawing_ui(
                 || progress_rect.contains(position)
         })
         .unwrap_or(false);
-    state.app_ui.show(context, product);
+    {
+        let ViewerState { app_ui, license, .. } = &mut *state;
+        app_ui.show(context, product, license);
+    }
     ui_state.pointer_over_ui = state.app_ui.open
         || help_was_open
         || state.gcode_settings_open
@@ -5423,6 +5464,7 @@ fn gcode_config_action(
     state: &mut ViewerState,
     action: GCodeConfigAction,
 ) -> Result<Option<String>, String> {
+    if !licensing::require(state) { return Err("此操作需要有效授权".into()); }
     let config_path = gcode_config_path();
     let directory = config_path.parent().unwrap_or_else(|| Path::new("."));
     let message = match action {
@@ -5820,6 +5862,9 @@ fn apply_cad_action(
     selection: &mut SelectionState,
     action: cad_edit::EditAction,
 ) -> bool {
+    if !licensing::require(state) {
+        return false;
+    }
     if state.drawing.is_none() {
         return false;
     }
@@ -6268,6 +6313,9 @@ fn focus_bounds(camera: &mut CameraRig, min: [f64; 3], max: [f64; 3], viewport: 
 }
 
 fn export_dxf_file(state: &mut ViewerState) {
+    if !licensing::require(state) {
+        return;
+    }
     if state.drawing.is_none() {
         return;
     }
@@ -6284,6 +6332,9 @@ fn export_dxf_file(state: &mut ViewerState) {
     else {
         return;
     };
+    if !licensing::require(state) {
+        return;
+    }
     match state.drawing.as_mut().unwrap().export_dxf(&path) {
         Ok(()) => push_message(state, format!("已导出当前 CAD 图纸：{}", path.display())),
         Err(error) => push_message(state, format!("DXF 导出失败：{error}")),
@@ -6308,6 +6359,9 @@ fn confirm_import_coverage(state: &mut ViewerState) -> bool {
 }
 
 fn export_gcode_file(state: &mut ViewerState) {
+    if !licensing::require(state) {
+        return;
+    }
     if !confirm_import_coverage(state) {
         return;
     }
@@ -6342,6 +6396,9 @@ fn export_gcode_file(state: &mut ViewerState) {
         return;
     };
 
+    if !licensing::require(state) {
+        return;
+    }
     let Some(program) = state.program.as_ref() else {
         push_message(state, "G 代码生成结果不可用，请重新计算");
         return;
@@ -6353,6 +6410,9 @@ fn export_gcode_file(state: &mut ViewerState) {
 }
 
 fn quick_export_gcode_file(state: &mut ViewerState) {
+    if !licensing::require(state) {
+        return;
+    }
     if !confirm_import_coverage(state) {
         return;
     }

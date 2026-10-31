@@ -35,7 +35,8 @@ pub fn update(
 ) {
     let (mut transform, mut visibility) = marker.into_inner();
     *visibility = Visibility::Hidden;
-    if space.mode != SpaceMode::Cam
+    if !state.license.allowed()
+        || space.mode != SpaceMode::Cam
         || !state.derived.trajectory_current()
         || !state.cam_workspace.display.tool_direction
     {

@@ -23,9 +23,15 @@ impl Controls {
 
     pub fn menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("帮助", |ui| {
-            for (tab, title) in ["快速入门  F1", "CAD 操作", "CAM 操作", "关于软件"]
-                .iter()
-                .enumerate()
+            for (tab, title) in [
+                "快速入门  F1",
+                "CAD 操作",
+                "CAM 操作",
+                "关于软件",
+                "软件授权",
+            ]
+            .iter()
+            .enumerate()
             {
                 if ui.button(*title).clicked() {
                     self.tab = tab;
@@ -36,14 +42,25 @@ impl Controls {
         });
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, product: &ProductInfo) {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        product: &ProductInfo,
+        license: &mut crate::licensing::State,
+    ) {
         if !self.open {
             return;
         }
-        let available = ctx.content_rect().size();
+        let viewport = ctx.viewport_rect();
+        let size = (viewport.size() - egui::vec2(48.0, 48.0))
+            .max(egui::vec2(160.0, 180.0))
+            .min(egui::vec2(780.0, 620.0));
         let mut close = false;
-        let response = egui::Modal::new(egui::Id::new("application_help")).show(ctx, |ui| {
-            ui.set_width((available.x - 48.0).clamp(120.0, 780.0));
+        let modal = egui::Modal::new(egui::Id::new("application_help"));
+        let area = modal.area.clone().constrain_to(viewport).default_size(size);
+        let response = modal.area(area).show(ctx, |ui| {
+            ui.set_min_size(size);
+            ui.set_max_size(size);
             ui.horizontal(|ui| {
                 logo(ui, 40.0);
                 ui.vertical(|ui| {
@@ -56,7 +73,7 @@ impl Controls {
             });
             ui.separator();
             ui.horizontal_wrapped(|ui| {
-                for (index, title) in ["快速入门", "CAD 操作", "CAM 操作", "关于软件"]
+                for (index, title) in ["快速入门", "CAD 操作", "CAM 操作", "关于软件", "软件授权"]
                     .iter()
                     .enumerate()
                 {
@@ -66,12 +83,14 @@ impl Controls {
             ui.separator();
             egui::ScrollArea::vertical()
                 .id_salt("help_content")
-                .max_height((available.y - 190.0).max(80.0))
+                .auto_shrink([false, false])
+                .max_height(ui.available_height())
                 .show(ui, |ui| match self.tab {
                     0 => quick_start(ui),
                     1 => cad_help(ui),
                     2 => cam_help(ui),
-                    _ => about(ui, product),
+                    3 => about(ui, product),
+                    _ => crate::license_ui::details(ui, license),
                 });
         });
         if close || response.should_close() {

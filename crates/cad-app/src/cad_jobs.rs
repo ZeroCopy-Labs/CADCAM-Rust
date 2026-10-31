@@ -484,12 +484,21 @@ fn execute(work: Work, run: &mut Run) -> Result<Output, String> {
 }
 
 pub fn open(state: &mut ViewerState, path: PathBuf) {
+    if !crate::licensing::require(state) {
+        return;
+    }
     state.performance.last.clear();
     state.derived.observe_profile(&state.gcode_profile);
     let guard = Guard::capture(state);
     state.tasks.request(guard, Intent::Open(path));
 }
 pub fn rebuild(state: &mut ViewerState) {
+    if !crate::licensing::require(state) {
+        return;
+    }
+    rebuild_inner(state);
+}
+fn rebuild_inner(state: &mut ViewerState) {
     state.derived.observe_profile(&state.gcode_profile);
     if state.drawing.is_none() {
         return;
@@ -501,6 +510,9 @@ pub fn rebuild(state: &mut ViewerState) {
     state.tasks.request(guard, Intent::Rebuild);
 }
 pub fn ensure(state: &mut ViewerState, action: Follow) -> bool {
+    if !matches!(action, Follow::SaveProject(_)) && !crate::licensing::require(state) {
+        return false;
+    }
     state.derived.observe_profile(&state.gcode_profile);
     if state.derived.trajectory_current() {
         return true;
@@ -509,7 +521,7 @@ pub fn ensure(state: &mut ViewerState, action: Follow) -> bool {
         crate::push_message(state, "请先打开图纸");
         return false;
     }
-    rebuild(state);
+    rebuild_inner(state);
     if !matches!(action, Follow::SaveProject(_)) {
         state.tasks.after_save = None;
     }
@@ -537,7 +549,7 @@ pub fn poll(mut state: ResMut<ViewerState>) {
         state.performance.discarded += 1;
         state.tasks.status = "文件应用已取消：当前输入已变化".into();
     }
-    if !state.cad_command.is_active() {
+    if !state.cad_command.is_active() || !state.license.allowed() {
         if let Some((_, action)) = state.tasks.pending_action.take() {
             apply_file_action(state, action);
         }
@@ -729,7 +741,12 @@ pub fn poll(mut state: ResMut<ViewerState>) {
 }
 
 fn apply_file_action(state: &mut ViewerState, action: AfterSave) {
-    if state.cad_command.is_active() {
+    if matches!(action, AfterSave::Open(_) | AfterSave::New) && !crate::licensing::require(state) {
+        return;
+    }
+    if state.cad_command.is_active()
+        && (state.license.allowed() || !matches!(action, AfterSave::Close | AfterSave::Exit))
+    {
         state.tasks.pending_action = Some((Guard::capture(state), action));
         state.tasks.status =
             "文件已就绪，等待当前 CAD 命令完成或取消；提交新几何会丢弃旧结果".into();

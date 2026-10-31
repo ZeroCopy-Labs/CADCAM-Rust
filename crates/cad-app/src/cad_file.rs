@@ -29,6 +29,9 @@ pub(super) fn open_drawing(state: &mut ViewerState, raw_path: &str) {
 }
 
 pub(super) fn install_prepared(state: &mut ViewerState, prepared: super::cad_jobs::Prepared) {
+    if !super::licensing::require(state) {
+        return;
+    }
     let c = prepared.candidate;
     let different = state.gcode_profile != c.profile;
     state.gcode_profile = c.profile;
@@ -203,8 +206,14 @@ fn install_data(
 }
 
 pub(super) fn new_drawing(state: &mut ViewerState) {
+    if !super::licensing::require(state) {
+        return;
+    }
     state.tasks.cancel();
     if confirm_replace(state) {
+        if !super::licensing::require(state) {
+        return;
+    }
         install_drawing(state, Some(EditableDrawing::blank()));
         push_message(state, "已新建毫米图纸");
     } else {
@@ -399,6 +408,9 @@ pub(super) fn maintain_recovery(time: Res<Time>, mut state: ResMut<ViewerState>)
 }
 
 pub(super) fn recover_drawing(state: &mut ViewerState) {
+    if !super::licensing::require(state) {
+        return;
+    }
     let directory = recovery_directory();
     if let Err(error) = std::fs::create_dir_all(&directory) {
         push_message(state, format!("无法访问恢复目录：{error}"));
