@@ -114,7 +114,6 @@ pub fn locked(
     );
     egui::CentralPanel::default().show(&mut root, |ui| {
         ui.horizontal(|ui| {
-            crate::app_ui::logo(ui, 32.0);
             ui.heading(&product.name);
             help = ui.button("帮助  F1").clicked();
         });

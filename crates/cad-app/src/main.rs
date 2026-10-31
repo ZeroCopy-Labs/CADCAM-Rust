@@ -54,6 +54,7 @@ mod cam_fly;
 mod cam_parameters;
 mod cam_rect;
 mod cam_sync;
+mod cam_setup;
 mod cam_timeline;
 mod cam_toolhead;
 mod cam_ui;
@@ -480,7 +481,6 @@ fn cad_command_input_suspended(state: &ViewerState) -> bool {
         || state.cad_workspace.drafting_menu_open
         || state.cam_workspace.menu_open
         || state.cam_parameters.blocking()
-        || state.cam_workspace.ui.settings_open
 }
 
 fn cad_command_submission(state: &ViewerState, raw: &str) -> String {
@@ -1357,7 +1357,6 @@ fn selection_input(
         || state.app_ui.open
         || state.cam_workspace.menu_open
         || state.cam_parameters.blocking()
-        || state.cam_workspace.ui.settings_open
         || context.egui_wants_pointer_input()
         || context.egui_is_using_pointer();
     if ui_active {
@@ -2205,464 +2204,6 @@ fn valid_tube_draft(t: &cam_analysis::TubeSection) -> bool {
         && t.radius >= 0.0
 }
 
-fn cam_analysis_ui(
-    ui: &mut egui::Ui,
-    analysis: &cam_analysis::CamAnalysis,
-    trajectory: Option<&cam_trajectory::MachineTrajectory>,
-    manual_tube: &mut cam_analysis::TubeSection,
-    manual_pair: &mut [Option<cam::UnitId>; 2],
-) -> CamAnalysisUiAction {
-    let mut action = CamAnalysisUiAction::default();
-    if !valid_tube_draft(manual_tube) {
-        ui.colored_label(
-            egui::Color32::LIGHT_RED,
-            "手动截面草稿未应用：尺寸须为正数、圆角须非负，所有参数须为有限值",
-        );
-    }
-
-    egui::CollapsingHeader::new("方管截面")
-        .default_open(true)
-        .show(ui, |ui| {
-            if let Some(section) = &analysis.tube_section {
-                egui::Grid::new("tube_section_table")
-                    .num_columns(2)
-                    .striped(true)
-                    .spacing([8.0, 3.0])
-                    .show(ui, |ui| {
-                        ui.label("中心 Y");
-                        ui.label(format!("{:.3}", section.center_y));
-                        ui.end_row();
-                        ui.label("中心 Z");
-                        ui.label(format!("{:.3}", section.center_z));
-                        ui.end_row();
-                        ui.label("Y 尺寸");
-                        ui.label(format!("{:.3}", section.size_y));
-                        ui.end_row();
-                        ui.label("Z 尺寸");
-                        ui.label(format!("{:.3}", section.size_z));
-                        ui.end_row();
-                        ui.label("圆角");
-                        ui.label(format!("{:.3}", section.radius));
-                        ui.end_row();
-                        ui.label("来源");
-                        ui.label(match section.source {
-                            cam_analysis::SectionSource::Auto => "自动",
-                            cam_analysis::SectionSource::Manual => "手动",
-                        });
-                        ui.end_row();
-                    });
-                if ui.small_button("清除截面（普通路径回退）").clicked() {
-                    action.clear_tube = true;
-                }
-                ui.separator();
-                ui.label("手动参数（点击应用才生效）");
-                if ui.small_button("还原当前截面参数").clicked() {
-                    *manual_tube = section.clone();
-                }
-                let edited = &mut *manual_tube;
-                ui.horizontal(|ui| {
-                    ui.label("中心 Y");
-                    ui.add(egui::DragValue::new(&mut edited.center_y).speed(0.1));
-                    ui.label("Z");
-                    ui.add(egui::DragValue::new(&mut edited.center_z).speed(0.1));
-                });
-                ui.horizontal(|ui| {
-                    ui.label("尺寸 Y");
-                    ui.add(egui::DragValue::new(&mut edited.size_y).speed(0.1));
-                    ui.label("Z");
-                    ui.add(egui::DragValue::new(&mut edited.size_z).speed(0.1));
-                });
-                ui.horizontal(|ui| {
-                    ui.label("圆角");
-                    ui.add(egui::DragValue::new(&mut edited.radius).speed(0.1));
-                    if ui
-                        .add_enabled(
-                            valid_tube_draft(edited),
-                            egui::Button::new("应用手动参数").small(),
-                        )
-                        .clicked()
-                    {
-                        action.manual_tube = Some(edited.clone());
-                    }
-                });
-            } else {
-                if analysis.tube_candidates.is_empty() {
-                    ui.label("未识别到方管截面候选");
-                } else {
-                    ui.label(format!(
-                        "候选 {} 个，请选择",
-                        analysis.tube_candidates.len()
-                    ));
-                    for (index, candidate) in analysis.tube_candidates.iter().take(8).enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(format!(
-                                "Y{:.2} Z{:.2} {:.2}×{:.2} R{:.2}",
-                                candidate.center_y,
-                                candidate.center_z,
-                                candidate.size_y,
-                                candidate.size_z,
-                                candidate.radius
-                            ));
-                            if ui.small_button("应用").clicked() {
-                                action.apply_tube = Some(index);
-                            }
-                        });
-                    }
-                }
-                ui.separator();
-                ui.label("无截面时可直接按加工单元导出；也可手动指定方管截面。");
-                ui.label("手动截面参数");
-                ui.horizontal(|ui| {
-                    ui.label("中心 Y");
-                    ui.add(egui::DragValue::new(&mut manual_tube.center_y).speed(0.1));
-                    ui.label("中心 Z");
-                    ui.add(egui::DragValue::new(&mut manual_tube.center_z).speed(0.1));
-                });
-                ui.horizontal(|ui| {
-                    ui.label("方管宽 Y");
-                    ui.add(egui::DragValue::new(&mut manual_tube.size_y).speed(0.1));
-                    ui.label("方管高 Z");
-                    ui.add(egui::DragValue::new(&mut manual_tube.size_z).speed(0.1));
-                });
-                ui.horizontal(|ui| {
-                    ui.label("圆角");
-                    ui.add(egui::DragValue::new(&mut manual_tube.radius).speed(0.1));
-                    if ui
-                        .add_enabled(
-                            valid_tube_draft(manual_tube),
-                            egui::Button::new("应用手动截面").small(),
-                        )
-                        .clicked()
-                    {
-                        action.manual_tube = Some(manual_tube.clone());
-                    }
-                });
-            }
-        });
-
-    if analysis.tube_section.is_some() || !analysis.plan.groups.is_empty() {
-        egui::CollapsingHeader::new("加工断面与区间")
-            .default_open(true)
-            .show(ui, |ui| {
-                if analysis.tube_section.is_none() {
-                    ui.label("未识别方管截面：当前按加工单元直接排序和导出。");
-                    ui.separator();
-                }
-                if analysis.machining_candidates.is_empty() {
-                    ui.label("未识别到加工断面候选");
-                } else {
-                    let existing: BTreeSet<cam::UnitId> = analysis
-                        .machining_sections
-                        .iter()
-                        .map(|section| section.unit_id)
-                        .collect();
-                    for (index, candidate) in
-                        analysis.machining_candidates.iter().take(8).enumerate()
-                    {
-                        if existing.contains(&candidate.unit_id) {
-                            continue;
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label(format!(
-                                "X {:.2}..{:.2} 绕数 {} 缺口 {} 偏差 {:.2}",
-                                candidate.x_min,
-                                candidate.x_max,
-                                candidate.winding,
-                                candidate.coverage_gap_bins,
-                                candidate.maximum_deviation
-                            ));
-                            if ui.small_button("应用").clicked() {
-                                action.apply_machining = Some(index);
-                            }
-                        });
-                    }
-                }
-
-                if !analysis.machining_sections.is_empty() {
-                    ui.separator();
-                    ui.label(format!(
-                        "已应用加工断面 {} 个",
-                        analysis.machining_sections.len()
-                    ));
-                    for (index, section) in analysis.machining_sections.iter().enumerate() {
-                        let covered = section.zone_mask.iter().filter(|value| **value).count();
-                        ui.label(format!(
-                            "断面 {} · {} · X {:.2}..{:.2}  绕数 {}  成员 {}  区位 {}",
-                            index + 1,
-                            analysis.end_cut_side(section.unit_id).label(),
-                            section.x_min,
-                            section.x_max,
-                            section.winding,
-                            section.boundary_units.len(),
-                            covered
-                        ));
-                        let mut trim = analysis.trim_sections.contains(&section.unit_id);
-                        if ui
-                            .checkbox(
-                                &mut trim,
-                                format!("断面 {} 仅作修边（不参与配对和壁厚补偿）", index + 1),
-                            )
-                            .changed()
-                        {
-                            action.trim_section = Some((section.unit_id, trim));
-                        }
-                    }
-                    ui.separator();
-                    ui.label("手动成品段配对");
-                    for (side, selected) in manual_pair.iter_mut().enumerate() {
-                        let label = if side == 0 { "左断面" } else { "右断面" };
-                        let text = analysis
-                            .machining_sections
-                            .iter()
-                            .position(|s| Some(s.unit_id) == *selected)
-                            .map(|i| format!("断面 {}", i + 1))
-                            .unwrap_or_else(|| "请选择".to_string());
-                        egui::ComboBox::from_id_salt(("part_pair", side))
-                            .selected_text(format!("{label}：{text}"))
-                            .show_ui(ui, |ui| {
-                                for (i, s) in analysis.machining_sections.iter().enumerate() {
-                                    ui.selectable_value(
-                                        selected,
-                                        Some(s.unit_id),
-                                        format!(
-                                            "断面 {} · X {:.2}..{:.2}",
-                                            i + 1,
-                                            s.x_min,
-                                            s.x_max
-                                        ),
-                                    );
-                                }
-                            });
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.button("应用左右配对").clicked() {
-                            if let [Some(left), Some(right)] = *manual_pair {
-                                action.pair_sections = Some((left, right));
-                            }
-                        }
-                        if ui.button("恢复自动配对").clicked() {
-                            action.reset_pairs = true;
-                        }
-                    });
-                    ui.label(
-                        "自动按轴向位置两两配对；相邻成品不共用断面。未配对断面可指定为修边。",
-                    );
-                }
-
-                for error in &analysis.grouping_errors {
-                    ui.colored_label(egui::Color32::RED, error);
-                }
-
-                if !analysis.intervals.is_empty() {
-                    ui.separator();
-                    ui.label("加工区间");
-                    for interval in &analysis.intervals {
-                        ui.label(format!(
-                            "{}: X {:.2}..{:.2}  {} 个单元",
-                            interval.id + 1,
-                            interval.x_start,
-                            interval.x_end,
-                            interval.units.len()
-                        ));
-                    }
-                }
-
-                if !analysis.groups.is_empty() {
-                    ui.separator();
-                    ui.label("断面加工组");
-                    for group in &analysis.groups {
-                        let title = format!(
-                            "{} {} · X {:.2}..{:.2} · {} 个单元",
-                            if group.left_section.is_some() {
-                                "成品段"
-                            } else {
-                                "组外/修边组"
-                            },
-                            group.id + 1,
-                            group.x_start,
-                            group.x_end,
-                            group.units.len()
-                        );
-                        egui::CollapsingHeader::new(title)
-                            .id_salt(("machining_group", group.id))
-                            .default_open(false)
-                            .show(ui, |ui| {
-                                for (label, boundary) in [
-                                    ("左端面", group.left_section),
-                                    ("右端面", group.right_section),
-                                ] {
-                                    if let Some(section_unit) = boundary {
-                                        let section_index = analysis
-                                            .machining_sections
-                                            .iter()
-                                            .position(|section| section.unit_id == section_unit);
-                                        ui.label(format!(
-                                            "{}：{}",
-                                            label,
-                                            section_index
-                                                .map(|index| format!("#{}", index + 1))
-                                                .unwrap_or_else(|| "未编号".to_string())
-                                        ));
-                                    }
-                                }
-                                for zone_group in &group.zone_groups {
-                                    if zone_group.units.is_empty() {
-                                        continue;
-                                    }
-                                    ui.label(format!(
-                                        "{}：{} 个单元",
-                                        zone_group.zone.label(),
-                                        zone_group.units.len()
-                                    ));
-                                }
-                            });
-                    }
-                }
-
-                if !analysis.plan.groups.is_empty() {
-                    ui.separator();
-                    ui.label("排序策略");
-                    let mut lazy = analysis.lazy_rotation;
-                    if ui.checkbox(&mut lazy, "懒旋转").changed() {
-                        action.set_lazy_rotation = Some(lazy);
-                    }
-                    let mut direction = analysis.rotation_direction;
-                    ui.horizontal(|ui| {
-                        if ui
-                            .radio_value(
-                                &mut direction,
-                                cam_analysis::RotationDirection::CounterClockwise,
-                                "逆时针",
-                            )
-                            .changed()
-                        {
-                            action.set_rotation_direction = Some(direction);
-                        }
-                        if ui
-                            .radio_value(
-                                &mut direction,
-                                cam_analysis::RotationDirection::Clockwise,
-                                "顺时针",
-                            )
-                            .changed()
-                        {
-                            action.set_rotation_direction = Some(direction);
-                        }
-                    });
-                    ui.label(
-                        "懒旋转：完成一个区位后再转下一个区位；关闭后按 YZ 平面沿 +X 扫描顺序。",
-                    );
-                    ui.label(
-                        "落刀点：懒旋转优先局部北极点，非懒旋转取 +X 极点；开放路径只选端点。",
-                    );
-                    ui.separator();
-                    ui.label("加工顺序（预览）");
-                    ui.label(
-                        "框选连续编号的加工单元后，按住 Ctrl 依次点击单元，点击顺序即最终顺序。",
-                    );
-                    ui.label("成品段顺序固定：左端面 → 各区位加工单元 → 右端面。");
-                    ui.label("左右端面固定在组首、组末；普通单元仅在两者之间排序。");
-                    for plan_group in &analysis.plan.groups {
-                        let title = format!(
-                            "组 {} · X {:.2}..{:.2}",
-                            plan_group.group_id + 1,
-                            plan_group.x_start,
-                            plan_group.x_end
-                        );
-                        egui::CollapsingHeader::new(title)
-                            .id_salt(("plan_group", plan_group.group_id))
-                            .default_open(false)
-                            .show(ui, |ui| {
-                                for (unit_index, unit) in plan_group.units.iter().enumerate() {
-                                    let kind = if unit.machining_cut {
-                                        analysis.end_cut_side(unit.unit_id).label().to_string()
-                                    } else {
-                                        unit.zone.label().to_string()
-                                    };
-                                    let direction = match unit.direction {
-                                        cam_analysis::UnitDirection::Forward => "正向",
-                                        cam_analysis::UnitDirection::Reverse => "反向",
-                                    };
-                                    ui.horizontal(|ui| {
-                                        if ui.small_button("定位").clicked() {
-                                            action.locate_unit = Some(unit.unit_id);
-                                        }
-                                        if !unit.machining_cut {
-                                            let can_up = unit_index > 0
-                                                && !plan_group.units[unit_index - 1].machining_cut;
-                                            let can_down = unit_index + 1 < plan_group.units.len()
-                                                && !plan_group.units[unit_index + 1].machining_cut;
-                                            if ui
-                                                .add_enabled(can_up, egui::Button::new("↑").small())
-                                                .clicked()
-                                            {
-                                                action.move_unit =
-                                                    Some((plan_group.group_id, unit_index, -1));
-                                            }
-                                            if ui
-                                                .add_enabled(
-                                                    can_down,
-                                                    egui::Button::new("↓").small(),
-                                                )
-                                                .clicked()
-                                            {
-                                                action.move_unit =
-                                                    Some((plan_group.group_id, unit_index, 1));
-                                            }
-                                        }
-                                        ui.add(
-                                            egui::Label::new(format!(
-                                                "{}. {}  #{:08X}  {}  起点 ({:.2}, {:.2}, {:.2})",
-                                                unit.order,
-                                                kind,
-                                                unit.unit_id.0 as u32,
-                                                direction,
-                                                unit.start_point[0],
-                                                unit.start_point[1],
-                                                unit.start_point[2]
-                                            ))
-                                            .wrap(),
-                                        );
-                                    });
-                                }
-                            });
-                    }
-                }
-            });
-
-        if let Some(trajectory) = trajectory {
-            if let Some(error) = &trajectory.error {
-                ui.colored_label(egui::Color32::RED, error);
-            } else if trajectory.moves.is_empty() {
-                ui.label("四轴轨迹：暂无");
-            } else {
-                egui::CollapsingHeader::new("四轴轨迹（预览）")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        ui.label(format!("加工单元：{}", trajectory.unit_count));
-                        ui.label(format!("飞扫单元：{} · 飞扫加工段：{}", trajectory.fly_unit_count, trajectory.fly_pass_count));
-                        ui.label(format!("矩形三段：{} 批 / {} 单元", trajectory.rectangle_batch_count, trajectory.rectangle_unit_count));
-                        ui.label(format!("运动段：{}", trajectory.moves.len()));
-                        ui.label(format!("切削段：{}", trajectory.cutting_move_count));
-                        ui.label(format!("旋转安全 Z：{:.3}", trajectory.safe_z));
-                        ui.label(format!(
-                            "A 范围：{:.2}° .. {:.2}°",
-                            trajectory.a_min, trajectory.a_max
-                        ));
-                        if let Some(last) = trajectory.moves.last() {
-                            ui.label(format!(
-                                "末姿态 X{:.2} Y{:.2} Z{:.2} A{:.2}",
-                                last.pose.x, last.pose.y, last.pose.z, last.pose.a
-                            ));
-                        }
-                    });
-            }
-        }
-    }
-
-    action
-}
-
 fn cam_unit_info_ui(
     ui: &mut egui::Ui,
     unit: &cam::MachiningUnit,
@@ -2843,8 +2384,7 @@ fn drawing_ui(
     if (!state.license.allowed() || (!state.gcode_settings_open
         && !state.file_ui.report_open
         && !state.performance.open
-        && !state.cam_parameters.blocking()
-        && !state.cam_workspace.ui.settings_open))
+        && !state.cam_parameters.blocking()))
         && context.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1))
     {
         state.app_ui.open = true;
@@ -3170,7 +2710,6 @@ fn drawing_ui(
 
     let menu_panel = egui::Panel::top("menu_bar").show(&mut root, |ui| {
         ui.horizontal_wrapped(|ui| {
-            app_ui::logo(ui, 22.0);
             ui.menu_button("文件", |ui| {
                 if ui
                     .add_enabled(
@@ -3643,8 +3182,7 @@ fn drawing_ui(
             .then_some(state.derived.inputs);
         let mut rebuild = false;
         let playback_enabled = !state.app_ui.open && !state.gcode_settings_open && !state.file_ui.report_open
-            && !state.performance.open && !state.cam_parameters.blocking()
-            && !state.cam_workspace.ui.settings_open;
+            && !state.performance.open && !state.cam_parameters.blocking();
         let rect = egui::Panel::bottom("cam_trajectory_bar")
             .resizable(false)
             .default_size(88.0)
@@ -4372,12 +3910,8 @@ fn drawing_ui(
         ) {
             cam_ui::execute(&mut state, &mut selection, &mut space, &mut camera, context, command);
         }
-        if let Some(command) = cam_ui::settings(context, &mut state) {
-            cam_ui::execute(&mut state, &mut selection, &mut space, &mut camera, context, command);
-        }
     } else {
         state.cam_parameters.dismiss();
-        state.cam_workspace.ui.settings_open = false;
     }
     cad_file::import_report_ui(context, &mut state);
     if let Some(unit) = state.trajectory_view.take_selection() {
@@ -4505,7 +4039,6 @@ fn drawing_ui(
         || state.file_ui.report_open
         || drafting_menu_was_open
         || cam_display_menu_was_open
-        || state.cam_workspace.ui.settings_open
         || state.cam_parameters.blocking()
         || state.cam_workspace.menu_open
         || state.cad_workspace.drafting_menu_open

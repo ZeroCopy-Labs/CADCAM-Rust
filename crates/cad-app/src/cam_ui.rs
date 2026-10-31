@@ -7,11 +7,19 @@ use crate::{
     cam::UnitId, cam_analysis::PlanUnit, CamAnalysisUiAction, SelectionState, ViewerState,
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum LeftPane {
+    Section,
+    Arrangement,
+    #[default]
+    Tree,
+}
+
 pub struct Controls {
-    pub tree_open: bool,
+    pub sidebar_open: bool,
     pub properties_open: bool,
     pub code_open: bool,
-    pub settings_open: bool,
+    pane: LeftPane,
     pub canvas: Option<egui::Rect>,
     last_selection: BTreeSet<UnitId>,
     reveal: Option<UnitId>,
@@ -21,10 +29,10 @@ pub struct Controls {
 impl Default for Controls {
     fn default() -> Self {
         Self {
-            tree_open: true,
+            sidebar_open: true,
             properties_open: false,
             code_open: true,
-            settings_open: false,
+            pane: LeftPane::Tree,
             canvas: None,
             last_selection: BTreeSet::new(),
             reveal: None,
@@ -65,7 +73,6 @@ fn editing_available(state: &ViewerState) -> bool {
     state.drawing.is_some()
         && state.derived.sources_current()
         && !state.cam_parameters.blocking()
-        && !state.cam_workspace.ui.settings_open
         && !state.gcode_settings_open
         && !state.file_ui.report_open
         && !state.performance.open
@@ -126,7 +133,7 @@ pub fn ribbon(
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                ui.toggle_value(&mut state.cam_workspace.ui.tree_open, "加工树");
+                ui.toggle_value(&mut state.cam_workspace.ui.sidebar_open, "左侧面板");
                 if ui
                     .toggle_value(&mut state.cam_workspace.ui.properties_open, "单元属性")
                     .changed()
@@ -166,7 +173,7 @@ fn unit_buttons(
             for (i, (icon, label, command)) in [
                 ("CAM_FIT", "定位所选", Command::Locate(units.clone())),
                 ("CAM_TREE", "源图元", Command::Source(units.clone())),
-                ("CAM_TREE", "截面与安排…", Command::Settings),
+                ("CAM_TREE", "加工安排", Command::Settings),
                 ("CAM_TREE", "取消选择", Command::Clear),
             ]
             .into_iter()
@@ -356,7 +363,6 @@ pub fn panels(
         ui_state.session = state.load_version;
         ui_state.last_selection.clear();
         ui_state.reveal = None;
-        ui_state.settings_open = false;
     }
     if ui_state.last_selection != selection.cam_selected {
         ui_state.reveal = selection
@@ -370,179 +376,51 @@ pub fn panels(
             ui_state.properties_open = true;
         }
     }
-    let max_width = (root.ctx().viewport_rect().width() * 0.28).max(180.0);
+    let max_width = (root.ctx().viewport_rect().width() * 0.32).max(220.0);
     let mut rects = Vec::new();
-    let mut open = state.cam_workspace.ui.tree_open;
+    let mut open = state.cam_workspace.ui.sidebar_open;
     let mut close = false;
     let mut revealed = false;
     if let Some(panel) = egui::Panel::left("cam_machining_tree")
-        .default_size(250.0)
-        .min_size(180.0)
+        .default_size(300.0)
+        .min_size(220.0)
         .max_size(max_width)
         .resizable(true)
         .show_collapsible(root, &mut open, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("加工树");
-                close = ui.small_button("收起 ×").clicked();
+            ui.horizontal_wrapped(|ui| {
+                for (pane, label) in [
+                    (LeftPane::Section, "截面"),
+                    (LeftPane::Arrangement, "加工安排"),
+                    (LeftPane::Tree, "加工树"),
+                ] {
+                    ui.selectable_value(&mut state.cam_workspace.ui.pane, pane, label);
+                }
+                close = ui.small_button("×").on_hover_text("收起左侧面板").clicked();
             });
             status(ui, state, commands);
-            ui.small("点击选择 · Shift 追加 · Ctrl 切换 · 双击定位；右键编辑");
             ui.separator();
             let ready = editing_available(state);
+            let pane = state.cam_workspace.ui.pane;
             ui.add_enabled_ui(ready, |ui| {
                 egui::ScrollArea::vertical()
-                    .id_salt("cam_tree_scroll")
+                    .id_salt(("cam_left_scroll", pane))
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if state.analysis.plan.groups.is_empty() {
-                            ui.weak("暂无加工安排；请打开图纸或检查截面与分组。");
-                        }
-                        for group in &state.analysis.plan.groups {
-                            let is_part = state
-                                .analysis
-                                .groups
-                                .iter()
-                                .any(|g| g.id == group.group_id && g.left_section.is_some());
-                            let title = format!(
-                                "{} {} · {} 单元",
-                                if is_part {
-                                    "成品段"
-                                } else {
-                                    "组外/修边"
-                                },
-                                group.group_id + 1,
-                                group.units.len()
-                            );
-                            let reveal = state.cam_workspace.ui.reveal;
-                            let contains = reveal
-                                .is_some_and(|id| group.units.iter().any(|u| u.unit_id == id));
-                            let header = egui::CollapsingHeader::new(title)
-                                .id_salt(("cam_tree_group", state.load_version, group.group_id))
-                                .default_open(true)
-                                .open(contains.then_some(true))
-                                .show(ui, |ui| {
-                                    ui.small(format!(
-                                        "X {:.3} … {:.3}",
-                                        group.x_start, group.x_end
-                                    ));
-                                    if ui.small_button("选择本组").clicked() {
-                                        choose(
-                                            ui,
-                                            &mut selection.cam_selected,
-                                            group.units.iter().map(|u| u.unit_id).collect(),
-                                        );
-                                    }
-                                    for unit in group.units.iter().filter(|u| {
-                                        u.machining_cut
-                                            && state.analysis.end_cut_side(u.unit_id)
-                                                != crate::cam_analysis::EndCutSide::Right
-                                    }) {
-                                        row(ui, state, selection, unit, commands, &mut revealed);
-                                    }
-                                    let mut zones = BTreeSet::new();
-                                    for unit in group.units.iter().filter(|u| !u.machining_cut) {
-                                        if !zones.insert(unit.zone) {
-                                            continue;
-                                        }
-                                        let units: Vec<_> = group
-                                            .units
-                                            .iter()
-                                            .filter(|u| !u.machining_cut && u.zone == unit.zone)
-                                            .collect();
-                                        let contains = reveal.is_some_and(|id| {
-                                            units.iter().any(|u| u.unit_id == id)
-                                        });
-                                        egui::CollapsingHeader::new(format!(
-                                            "{} · {}",
-                                            unit.zone.label(),
-                                            units.len()
-                                        ))
-                                        .id_salt((
-                                            "cam_tree_zone",
-                                            state.load_version,
-                                            group.group_id,
-                                            unit.zone,
-                                        ))
-                                        .default_open(false)
-                                        .open(contains.then_some(true))
-                                        .show(ui, |ui| {
-                                            if ui.small_button("选择本区位").clicked() {
-                                                choose(
-                                                    ui,
-                                                    &mut selection.cam_selected,
-                                                    units.iter().map(|u| u.unit_id).collect(),
-                                                );
-                                            }
-                                            for unit in units {
-                                                row(
-                                                    ui,
-                                                    state,
-                                                    selection,
-                                                    unit,
-                                                    commands,
-                                                    &mut revealed,
-                                                );
-                                            }
-                                        });
-                                    }
-                                    for unit in group.units.iter().filter(|u| {
-                                        u.machining_cut
-                                            && state.analysis.end_cut_side(u.unit_id)
-                                                == crate::cam_analysis::EndCutSide::Right
-                                    }) {
-                                        row(ui, state, selection, unit, commands, &mut revealed);
-                                    }
-                                });
-                            if header.header_response.double_clicked() {
-                                commands.push(Command::Locate(
-                                    group.units.iter().map(|u| u.unit_id).collect(),
-                                ));
+                    .show(ui, |ui| match pane {
+                        LeftPane::Section => {
+                            if let Some(action) = crate::cam_setup::section(ui, state) {
+                                commands.push(Command::Analysis(action));
                             }
                         }
-                        let planned: BTreeSet<_> = state
-                            .analysis
-                            .plan
-                            .groups
-                            .iter()
-                            .flat_map(|g| &g.units)
-                            .map(|u| u.unit_id)
-                            .collect();
-                        let unplanned: Vec<_> = state
-                            .cam
-                            .units
-                            .iter()
-                            .filter(|u| !planned.contains(&u.id))
-                            .collect();
-                        if !unplanned.is_empty() {
-                            egui::CollapsingHeader::new(format!(
-                                "未编入计划 · {}",
-                                unplanned.len()
-                            ))
-                            .id_salt(("cam_unplanned", state.load_version))
-                            .open(
-                                state
-                                    .cam_workspace
-                                    .ui
-                                    .reveal
-                                    .filter(|id| unplanned.iter().any(|u| u.id == *id))
-                                    .map(|_| true),
-                            )
-                            .default_open(true)
-                            .show(ui, |ui| {
-                                for unit in unplanned {
-                                    let response = ui.selectable_label(
-                                        selection.cam_selected.contains(&unit.id),
-                                        format!("单元 #{:08X}", unit.id.0 as u32),
-                                    );
-                                    select_response(
-                                        ui, state, selection, &response, unit.id, commands,
-                                    );
-                                    if state.cam_workspace.ui.reveal == Some(unit.id) {
-                                        response.scroll_to_me(Some(egui::Align::Center));
-                                        revealed = true;
-                                    }
-                                }
-                            });
+                        LeftPane::Arrangement => {
+                            if let Some(action) = crate::cam_setup::arrangements(ui, state) {
+                                commands.push(Command::Analysis(action));
+                            }
+                            ui.separator();
+                            plan_groups(ui, state, selection, commands, true, &mut revealed);
+                        }
+                        LeftPane::Tree => {
+                            ui.small("点击选择 · 双击定位 · 右键编辑");
+                            plan_groups(ui, state, selection, commands, false, &mut revealed);
                         }
                     });
             });
@@ -550,7 +428,7 @@ pub fn panels(
     {
         rects.push(panel.response.rect);
     }
-    state.cam_workspace.ui.tree_open = open && !close;
+    state.cam_workspace.ui.sidebar_open = open && !close;
     if revealed {
         state.cam_workspace.ui.reveal = None;
     }
@@ -601,6 +479,206 @@ pub fn panels(
     rects
 }
 
+fn plan_groups(
+    ui: &mut egui::Ui,
+    state: &ViewerState,
+    selection: &mut SelectionState,
+    commands: &mut Vec<Command>,
+    ordered: bool,
+    revealed: &mut bool,
+) {
+    if state.analysis.plan.groups.is_empty() {
+        ui.weak("暂无加工安排，请打开图纸或检查端面设置。");
+    }
+    for group in &state.analysis.plan.groups {
+        let is_part = state
+            .analysis
+            .groups
+            .iter()
+            .any(|g| g.id == group.group_id && g.left_section.is_some());
+        let title = format!(
+            "{} {} · {} 单元",
+            if is_part {
+                "成品段"
+            } else {
+                "组外/修边"
+            },
+            group.group_id + 1,
+            group.units.len()
+        );
+        let reveal = state.cam_workspace.ui.reveal;
+        let contains = reveal.is_some_and(|id| group.units.iter().any(|u| u.unit_id == id));
+        let header = egui::CollapsingHeader::new(title)
+            .id_salt(("cam_tree_group", state.load_version, group.group_id))
+            .default_open(state.analysis.plan.groups.len() == 1)
+            .open(contains.then_some(true))
+            .show(ui, |ui| {
+                let range = ui.small(format!("X {:.3} … {:.3}", group.x_start, group.x_end));
+                if let Some(interval) = state
+                    .analysis
+                    .intervals
+                    .iter()
+                    .find(|interval| interval.id == group.group_id)
+                {
+                    range.on_hover_text(format!(
+                        "加工范围 X {:.3} … {:.3}\n普通加工 {} 个单元（不含端面）",
+                        interval.x_start,
+                        interval.x_end,
+                        interval.units.len()
+                    ));
+                }
+                if ui.small_button("选择本组").clicked() {
+                    choose(
+                        ui,
+                        &mut selection.cam_selected,
+                        group.units.iter().map(|u| u.unit_id).collect(),
+                    );
+                }
+                if let Some(part) = state
+                    .analysis
+                    .groups
+                    .iter()
+                    .find(|part| part.id == group.group_id)
+                {
+                    let section_label = |id| {
+                        state
+                            .analysis
+                            .machining_sections
+                            .iter()
+                            .position(|s| Some(s.unit_id) == id)
+                            .map(|index| format!("#{}", index + 1))
+                            .unwrap_or_else(|| "—".into())
+                    };
+                    if part.left_section.is_some() || part.right_section.is_some() {
+                        ui.small(format!(
+                            "左 {} → 右 {}",
+                            section_label(part.left_section),
+                            section_label(part.right_section)
+                        ));
+                    }
+                }
+                if ordered {
+                    for (index, unit) in group.units.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            for (delta, title, neighbor) in [
+                                (-1, "↑", index.checked_sub(1)),
+                                (1, "↓", index.checked_add(1)),
+                            ] {
+                                let can_move = !unit.machining_cut
+                                    && neighbor
+                                        .and_then(|i| group.units.get(i))
+                                        .is_some_and(|u| !u.machining_cut);
+                                if ui
+                                    .add_enabled(can_move, egui::Button::new(title).small())
+                                    .clicked()
+                                {
+                                    commands.push(Command::Analysis(CamAnalysisUiAction {
+                                        move_unit: Some((group.group_id, index, delta)),
+                                        ..Default::default()
+                                    }));
+                                }
+                            }
+                            row(ui, state, selection, unit, commands, revealed);
+                        });
+                    }
+                    return;
+                }
+                for unit in group.units.iter().filter(|u| {
+                    u.machining_cut
+                        && state.analysis.end_cut_side(u.unit_id)
+                            != crate::cam_analysis::EndCutSide::Right
+                }) {
+                    row(ui, state, selection, unit, commands, revealed);
+                }
+                let mut zones = BTreeSet::new();
+                for unit in group.units.iter().filter(|u| !u.machining_cut) {
+                    if !zones.insert(unit.zone) {
+                        continue;
+                    }
+                    let units: Vec<_> = group
+                        .units
+                        .iter()
+                        .filter(|u| !u.machining_cut && u.zone == unit.zone)
+                        .collect();
+                    let contains = reveal.is_some_and(|id| units.iter().any(|u| u.unit_id == id));
+                    egui::CollapsingHeader::new(format!("{} · {}", unit.zone.label(), units.len()))
+                        .id_salt((
+                            "cam_tree_zone",
+                            state.load_version,
+                            group.group_id,
+                            unit.zone,
+                        ))
+                        .default_open(false)
+                        .open(contains.then_some(true))
+                        .show(ui, |ui| {
+                            if ui.small_button("选择本区位").clicked() {
+                                choose(
+                                    ui,
+                                    &mut selection.cam_selected,
+                                    units.iter().map(|u| u.unit_id).collect(),
+                                );
+                            }
+                            for unit in units {
+                                row(ui, state, selection, unit, commands, revealed);
+                            }
+                        });
+                }
+                for unit in group.units.iter().filter(|u| {
+                    u.machining_cut
+                        && state.analysis.end_cut_side(u.unit_id)
+                            == crate::cam_analysis::EndCutSide::Right
+                }) {
+                    row(ui, state, selection, unit, commands, revealed);
+                }
+            });
+        if header.header_response.double_clicked() {
+            commands.push(Command::Locate(
+                group.units.iter().map(|u| u.unit_id).collect(),
+            ));
+        }
+    }
+    let planned: BTreeSet<_> = state
+        .analysis
+        .plan
+        .groups
+        .iter()
+        .flat_map(|g| &g.units)
+        .map(|u| u.unit_id)
+        .collect();
+    let unplanned: Vec<_> = state
+        .cam
+        .units
+        .iter()
+        .filter(|u| !planned.contains(&u.id))
+        .collect();
+    if !unplanned.is_empty() {
+        egui::CollapsingHeader::new(format!("未编入计划 · {}", unplanned.len()))
+            .id_salt(("cam_unplanned", state.load_version))
+            .open(
+                state
+                    .cam_workspace
+                    .ui
+                    .reveal
+                    .filter(|id| unplanned.iter().any(|u| u.id == *id))
+                    .map(|_| true),
+            )
+            .default_open(true)
+            .show(ui, |ui| {
+                for unit in unplanned {
+                    let response = ui.selectable_label(
+                        selection.cam_selected.contains(&unit.id),
+                        format!("单元 #{:08X}", unit.id.0 as u32),
+                    );
+                    select_response(ui, state, selection, &response, unit.id, commands);
+                    if state.cam_workspace.ui.reveal == Some(unit.id) {
+                        response.scroll_to_me(Some(egui::Align::Center));
+                        *revealed = true;
+                    }
+                }
+            });
+    }
+}
+
 fn status(ui: &mut egui::Ui, state: &mut ViewerState, commands: &mut Vec<Command>) {
     if state.drawing.is_none() {
         ui.weak("请打开图纸");
@@ -609,7 +687,12 @@ fn status(ui: &mut egui::Ui, state: &mut ViewerState, commands: &mut Vec<Command
     if !state.derived.sources_current() {
         ui.colored_label(egui::Color32::YELLOW, "加工数据正在更新…");
     } else if state.derived.trajectory_current() {
-        ui.small("加工数据已更新");
+        let status = ui.small("加工数据已更新");
+        if let Some(trajectory) = &state.trajectory {
+            status.on_hover_text(format!("{} 单元 · {} 切削段\n飞扫 {} 单元 / {} 加工段\n矩形三段 {} 批 / {} 单元\nA {:.2}° … {:.2}°", trajectory.unit_count, trajectory.cutting_move_count,
+                trajectory.fly_unit_count, trajectory.fly_pass_count, trajectory.rectangle_batch_count, trajectory.rectangle_unit_count,
+                trajectory.a_min, trajectory.a_max));
+        }
     } else {
         ui.colored_label(egui::Color32::YELLOW, "刀路待重算");
     }
@@ -624,6 +707,15 @@ fn status(ui: &mut egui::Ui, state: &mut ViewerState, commands: &mut Vec<Command
     }
     if let Some(error) = &state.machining_error {
         ui.colored_label(egui::Color32::LIGHT_RED, error);
+    }
+    if let Some(error) = state
+        .trajectory
+        .as_ref()
+        .and_then(|trajectory| trajectory.error.as_ref())
+    {
+        if state.machining_error.as_deref() != Some(error.as_str()) {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
     }
     if state
         .drawing
@@ -663,12 +755,15 @@ fn row(
     let role = if unit.machining_cut {
         state.analysis.end_cut_side(unit.unit_id).label()
     } else {
-        "加工单元"
+        unit.zone.label()
     };
     let response = ui
-        .selectable_label(
-            selection.cam_selected.contains(&unit.unit_id),
-            format!("{} · {}", unit.order, role),
+        .add(
+            egui::Button::selectable(
+                selection.cam_selected.contains(&unit.unit_id),
+                format!("{} · {}", unit.order, role),
+            )
+            .truncate(),
         )
         .on_hover_text(format!(
             "单元 #{:016X}\n{} · 起点 X{:.3} Y{:.3} Z{:.3}",
@@ -953,62 +1048,6 @@ pub fn context_actions(
     command
 }
 
-pub fn settings(context: &egui::Context, state: &mut ViewerState) -> Option<Command> {
-    if !state.cam_workspace.ui.settings_open {
-        return None;
-    }
-    let mut open = true;
-    let response = egui::Window::new("CAM 截面与加工安排")
-        .open(&mut open)
-        .default_size(egui::vec2(700.0, 600.0))
-        .show(context, |ui| {
-            egui::ScrollArea::vertical()
-                .show(ui, |ui| {
-                    let ready = state.derived.sources_current();
-                    if !ready {
-                        ui.colored_label(
-                            egui::Color32::YELLOW,
-                            "加工分析更新中，完成后可编辑安排。",
-                        );
-                    }
-                    let mut action = CamAnalysisUiAction::default();
-                    ui.add_enabled_ui(ready, |ui| {
-                        if !state.analysis.pending_arrangements.is_empty() {
-                            for issue in &state.analysis.pending_arrangements {
-                                ui.colored_label(egui::Color32::YELLOW, issue);
-                            }
-                            if ui.button("已核对并处理失效安排，使用当前安排").clicked()
-                            {
-                                action.acknowledge_pending = true;
-                            }
-                        }
-                        let current = state.derived.trajectory_current();
-                        let ViewerState {
-                            analysis,
-                            trajectory,
-                            manual_tube,
-                            manual_pair,
-                            ..
-                        } = state;
-                        let mut edited = crate::cam_analysis_ui(
-                            ui,
-                            analysis,
-                            trajectory.as_ref().filter(|_| current),
-                            manual_tube,
-                            manual_pair,
-                        );
-                        edited.acknowledge_pending = action.acknowledge_pending;
-                        action = edited;
-                    });
-                    Command::Analysis(action)
-                })
-                .inner
-        });
-    state.cam_workspace.ui.settings_open =
-        open && !context.input(|i| i.key_pressed(egui::Key::Escape));
-    response.and_then(|r| r.inner)
-}
-
 pub fn execute(
     state: &mut ViewerState,
     selection: &mut SelectionState,
@@ -1176,11 +1215,11 @@ pub fn execute(
         }
         Command::Settings => {
             state.cam_parameters.dismiss();
-            state.cam_workspace.ui.settings_open = true;
+            state.cam_workspace.ui.sidebar_open = true;
+            state.cam_workspace.ui.pane = LeftPane::Arrangement;
         }
         Command::GCode => {
             state.cam_parameters.dismiss();
-            state.cam_workspace.ui.settings_open = false;
             state.gcode_settings_open = true;
         }
         Command::Export if ready => crate::export_gcode_file(state),

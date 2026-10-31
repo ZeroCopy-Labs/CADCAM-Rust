@@ -256,7 +256,6 @@ pub fn ui(
     let mut opened = false;
     if !state.cam_parameters.blocking()
         && !state.cam_workspace.menu_open
-        && !state.cam_workspace.ui.settings_open
     {
         if let Some(pos) = ctx
             .input(|i| i.pointer.interact_pos())
