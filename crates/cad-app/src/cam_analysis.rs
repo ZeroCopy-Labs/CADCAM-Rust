@@ -443,7 +443,7 @@ pub struct PlanUnit {
     pub end_point: [f64; 3],
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum UnitDirection {
     #[default]
     Forward,
@@ -502,6 +502,7 @@ pub struct CamAnalysis {
     pub pending_arrangements: Vec<String>,
     pub z_overrides: BTreeMap<UnitId, f64>,
     pub logical_faces: BTreeMap<UnitId, crate::cam_end::LogicalFace>,
+    pub path_overrides: BTreeMap<UnitId, crate::cam_manual::Choice>,
 }
 
 /// Formal machining choices only; paths, fitted candidates and trajectories are rebuilt.
@@ -520,6 +521,8 @@ pub struct MachiningSetup {
     pub z_overrides: BTreeMap<UnitId, f64>,
     #[serde(default)]
     pub logical_faces: BTreeMap<UnitId, crate::cam_end::LogicalFace>,
+    #[serde(default)]
+    pub path_overrides: BTreeMap<UnitId, crate::cam_manual::Choice>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -552,6 +555,7 @@ impl Default for CamAnalysis {
             pending_arrangements: Vec::new(),
             z_overrides: BTreeMap::new(),
             logical_faces: BTreeMap::new(),
+            path_overrides: BTreeMap::new(),
         }
     }
 }
@@ -582,6 +586,7 @@ impl CamAnalysis {
             pending: self.pending_arrangements.clone(),
             z_overrides: self.z_overrides.clone(),
             logical_faces: self.logical_faces.clone(),
+            path_overrides: self.path_overrides.clone(),
             orders: self
                 .manual_orders
                 .iter()
@@ -637,6 +642,9 @@ impl CamAnalysis {
                 return Err("项目方管截面参数无效".into());
             }
         }
+        if setup.path_overrides.values().any(|c| c.start.is_some_and(|p|!p.iter().all(|v|v.is_finite()))) {
+            return Err("项目人工起点包含无效坐标".into());
+        }
         let mut face_members = BTreeSet::new();
         for (anchor, face) in &setup.logical_faces {
             if face.members.first() != Some(anchor) || !face.plane.valid() || face.members.iter().any(|id| !face_members.insert(*id)) {
@@ -650,6 +658,7 @@ impl CamAnalysis {
             .copied()
             .chain(setup.pairs.iter().flat_map(|(l, r)| [*l, *r]))
             .chain(setup.trims.iter().copied())
+            .chain(setup.path_overrides.keys().copied())
             .chain(setup.logical_faces.values().flat_map(|f| f.members.iter().copied()))
             .chain(
                 setup
@@ -677,6 +686,7 @@ impl CamAnalysis {
             pending_arrangements: setup.pending,
             z_overrides: setup.z_overrides,
             logical_faces: setup.logical_faces,
+            path_overrides: setup.path_overrides,
             ..Default::default()
         };
         if reconcile {
@@ -726,6 +736,21 @@ impl CamAnalysis {
                     "断面 #{:08X} 的成员或闭合状态已改变，请重新指定断面及配对",
                     section.unit_id.0
                 ));
+            }
+        }
+        for (id, choice) in &self.path_overrides {
+            if valid(*id) {
+                let mut choice = choice.clone();
+                if let Some(point) = choice.start {
+                    let nearest = ordered_unit_points(display,cam,*id).and_then(|path|crate::cam_manual::nearest(&path,point,cam.unit(*id)?.closed));
+                    if nearest.is_none_or(|p|distance3(p,point)>JOIN_TOLERANCE) {
+                        choice.start = None;
+                        next.pending_arrangements.push(format!("单元 #{:08X} 的人工起点已离开原路径，已恢复自动起点",id.0));
+                    }
+                }
+                if choice.direction.is_some() || choice.start.is_some() { next.path_overrides.insert(*id,choice); }
+            } else {
+                next.pending_arrangements.push(format!("单元 #{:08X} 的人工方向/起点已失效，请重新指定",id.0));
             }
         }
         for (id, height) in &self.z_overrides {
@@ -1500,7 +1525,7 @@ impl CamAnalysis {
         }
     }
 
-    fn rebuild_plan(&mut self, display: &DisplayData, cam: &CamModel) {
+    pub(crate) fn rebuild_plan(&mut self, display: &DisplayData, cam: &CamModel) {
         if self.tube_section.is_none() {
             self.rebuild_without_tube_section(display, cam);
             return;
@@ -1777,6 +1802,12 @@ impl CamAnalysis {
                 } else {
                     choose_unit_direction(display, cam, unit.unit_id, previous_end)
                 };
+                let entry = entry.and_then(|entry| {
+                    if let Some(choice) = self.path_overrides.get(&unit.unit_id) {
+                        let path = ordered_unit_points(display,cam,unit.unit_id)?;
+                        crate::cam_manual::entry(choice,&path,cam.unit(unit.unit_id)?.closed,entry)
+                    } else { Some(entry) }
+                });
                 if let Some((direction, start, end)) = entry {
                     unit.direction = direction;
                     unit.start_point = start;
@@ -2159,22 +2190,17 @@ pub fn oriented_unit_path_from(
         if path.len() >= 2 && distance3(path[0], *path.last()?) > 1.0e-9 {
             path.push(path[0]);
         }
-        if let Some(start_point) = start_point {
+        if let Some(start) = start_point {
             let span = path.len().saturating_sub(1);
-            if span >= 2 {
-                let index = (0..span)
-                    .min_by(|left, right| {
-                        distance3(path[*left], start_point)
-                            .partial_cmp(&distance3(path[*right], start_point))
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                    .unwrap_or(0);
-                if index > 0 {
-                    let mut rotated = Vec::with_capacity(path.len());
-                    rotated.extend_from_slice(&path[index..]);
-                    rotated.extend_from_slice(&path[1..=index]);
-                    path = rotated;
+            if span > 0 {
+                let (index, point) = path.windows(2).enumerate().map(|(i,pair)| {
+                    (i,crate::cam_manual::on_segment(pair[0],pair[1],start))
+                }).min_by(|(_,a),(_,b)| distance3(*a,start).total_cmp(&distance3(*b,start)))?;
+                let mut rotated = vec![point];
+                for p in path[index+1..span].iter().chain(&path[..=index]).chain(std::iter::once(&point)) {
+                    if distance3(*rotated.last()?,*p)>1e-10 { rotated.push(*p); }
                 }
+                path = rotated;
             }
         }
     }

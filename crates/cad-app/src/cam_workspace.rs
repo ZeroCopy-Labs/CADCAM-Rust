@@ -89,7 +89,7 @@ impl DisplaySettings {
                 ui.checkbox(&mut self.tool_direction, "刀头方向");
                 ui.checkbox(&mut self.axes, "坐标辅助");
                 ui.separator();
-                ui.small("点选/框选原图或修正后单元；刀路、编号和辅助线只供查看。");
+                ui.small("点选/框选原图或修正后单元；双击单元反向，拖动红箭头设置起点。");
                 ui.small("仅当前单元、仅已播放只过滤加工路径，不隐藏加工单元。");
                 if ui.button("恢复默认显示").clicked() {
                     *self = Self::default();
@@ -110,6 +110,8 @@ impl DisplaySettings {
 
 #[derive(Default)]
 pub struct Workspace {
+    pub manual_drag: Option<crate::cam_manual::Drag>,
+    pub last_manual_click: Option<(UnitId,Vec2,std::time::Instant)>,
     pub display: DisplaySettings,
     pub ui: crate::cam_ui::Controls,
     pub menu_open: bool,
@@ -265,6 +267,18 @@ pub fn update_picking(state: &mut ViewerState, camera: &Camera, transform: &Glob
 }
 
 impl Workspace {
+    pub fn arrow_hit(&self, frame:crate::cad_view::ViewFrame, camera:&Camera, transform:&GlobalTransform,
+        cursor:Vec2, canvas:egui::Rect, cam:&crate::cam::CamModel) -> Option<UnitId> {
+        if !self.display.arrows { return None; }
+        self.corrected.paths.iter().filter_map(|path| {
+            let (start,tip)=arrow_points(path,frame,camera,transform,canvas)?;
+            let d=tip-start; let p=egui::pos2(cursor.x,cursor.y);
+            let t=((p-start).dot(d)/d.length_sq()).clamp(0.0,1.0);
+            let distance=(p-start-d*t).length_sq();
+            (distance<=100.0).then_some((distance,cam.unit_for_entity(path.entity_id)?))
+        }).min_by(|a,b|a.0.total_cmp(&b.0)).map(|(_,id)|id)
+    }
+
     pub fn selection_bounds(
         &self,
         cam: &crate::cam::CamModel,
@@ -351,20 +365,9 @@ impl Workspace {
         };
         if self.display.arrows {
             for path in &self.corrected.paths {
-                let Some(start) = path.points.first().and_then(|p| screen(*p)) else {
-                    continue;
-                };
-                let direction = path
-                    .points
-                    .iter()
-                    .skip(1)
-                    .filter_map(|p| screen(*p))
-                    .map(|p| p - start)
-                    .find(|d| d.length() > 2.0);
-                if let Some(d) = direction {
-                    let red = egui::Color32::from_rgb(255, 64, 64);
-                    let direction = d.normalized();
-                    let tip = start + direction * 27.0;
+                if let Some((start,tip)) = arrow_points(path,frame,camera,transform,canvas) {
+                    let red = egui::Color32::from_rgb(255,64,64);
+                    let direction = (tip-start).normalized();
                     let perpendicular = egui::vec2(-direction.y, direction.x);
                     let stroke = egui::Stroke::new(3.0, red);
                     painter.circle_filled(start, 4.5, red);
@@ -375,6 +378,20 @@ impl Workspace {
                             stroke,
                         );
                     }
+                }
+            }
+        }
+        if self.manual_drag.is_some() {
+            context.set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if self.display.arrows && context.pointer_latest_pos().is_some_and(|p|
+            canvas.contains(p) && self.arrow_hit(frame,camera,transform,Vec2::new(p.x,p.y),canvas,cam).is_some()) {
+            context.set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        if let Some(drag) = &self.manual_drag {
+            if let Some((_,point)) = drag.point {
+                if let Some(p) = screen(point) {
+                    painter.circle_stroke(p,8.0,egui::Stroke::new(2.0,egui::Color32::YELLOW));
+                    label(&painter,p+egui::vec2(14.0,-14.0),"松开设置起点 · Esc 取消",egui::Color32::YELLOW);
                 }
             }
         }
@@ -531,4 +548,13 @@ fn label(painter: &egui::Painter, p: egui::Pos2, text: &str, color: egui::Color3
         egui::Color32::from_rgba_unmultiplied(8, 12, 18, 210),
     );
     painter.galley(p, galley, color);
+}
+
+fn arrow_points(path:&DisplayPath, frame:crate::cad_view::ViewFrame, camera:&Camera,
+    transform:&GlobalTransform,canvas:egui::Rect) -> Option<(egui::Pos2,egui::Pos2)> {
+    let screen=|p|frame.project(camera,transform,p).map(|p|egui::pos2(p.x,p.y));
+    let start=screen(*path.points.first()?)?;
+    if !canvas.contains(start) {return None;}
+    let direction=path.points.iter().skip(1).filter_map(|p|screen(*p)).map(|p|p-start).find(|d|d.length()>2.0)?;
+    Some((start,start+direction.normalized()*27.0))
 }

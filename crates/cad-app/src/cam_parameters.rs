@@ -249,8 +249,7 @@ pub fn ui(
     transform: &GlobalTransform,
 ) -> Option<crate::cam_ui::Command> {
     if !state.derived.sources_current() {
-        state.cam_parameters.context = None;
-        state.cam_parameters.editor = None;
+        state.cam_parameters.dismiss();
         return None;
     }
     let mut command = None;

@@ -58,6 +58,8 @@ pub enum Command {
     Clear,
     Settings,
     EndFace(BTreeSet<UnitId>),
+    Reverse(BTreeSet<UnitId>),
+    Reset(crate::cam_manual::Reset,Option<BTreeSet<UnitId>>),
     GCode,
     Export,
     Validate,
@@ -110,9 +112,14 @@ pub fn ribbon(
     let ready = editing_available(state);
     let selected = ready && !selection.cam_selected.is_empty();
     let mut rotation_menu_open = false;
+    let mut manual_menu_open = false;
     ui.horizontal_wrapped(|ui| {
         panel(ui, "加工单元", 216.0, |ui| {
-            unit_buttons(ui, state, selection, ready, &mut commands)
+            unit_buttons(ui, state, selection, ready, &mut commands);
+            ui.add_enabled_ui(ready,|ui| {
+                if let Some(kind) = crate::cam_manual::menu(ui,state,None) { commands.push(Command::Reset(kind,None)); }
+                manual_menu_open=ui.ctx().any_popup_open();
+            });
         });
         panel(ui, "修正与历史", 216.0, |ui| {
             correction_buttons(ui, state, selection, selected, ready, &mut commands)
@@ -155,7 +162,7 @@ pub fn ribbon(
             output_buttons(ui, ready, &mut commands)
         });
     });
-    state.cam_workspace.menu_open |= rotation_menu_open;
+    state.cam_workspace.menu_open |= rotation_menu_open || manual_menu_open;
     commands
 }
 
@@ -308,6 +315,7 @@ fn process_buttons(
             let mut fly = state.gcode_profile.fly;
             let changed = ui
                 .add_enabled(ready, egui::Checkbox::new(&mut fly.enabled, "通用往返飞扫"))
+                .on_hover_text("存在人工方向、起点或顺序的成品组优先保留人工设置，使用普通加工。")
                 .changed();
             if columns == 1 {
                 ui.end_row();
@@ -317,7 +325,7 @@ fn process_buttons(
                     ready,
                     egui::Checkbox::new(&mut fly.rectangular_enabled, "矩形三段飞扫"),
                 )
-                .on_hover_text("批内与三阶段之间关光直连、不额外抬刀；详细参数见 G 代码配置")
+                .on_hover_text("批内与三阶段之间关光直连、不额外抬刀；存在人工方向、起点或顺序的组使用普通加工。详细参数见 G 代码配置")
                 .changed();
             if changed || rectangle_changed {
                 commands.push(Command::Analysis(CamAnalysisUiAction {
@@ -823,6 +831,13 @@ fn inspector(
         return;
     }
     ui.strong(format!("已选择 {} 个单元", units.len()));
+    let direction_count=units.iter().filter(|id|state.analysis.path_overrides.get(id).is_some_and(|c|c.direction.is_some())).count();
+    let start_count=units.iter().filter(|id|state.analysis.path_overrides.get(id).is_some_and(|c|c.start.is_some())).count();
+    ui.label(format!("人工方向 {direction_count} · 人工起点 {start_count}"));
+    if direction_count>0 || start_count>0 {
+        ui.small("人工刀路优先；所属成品组使用普通加工。右键可按类恢复自动。");
+    }
+
     let ViewerState {
         cam_parameters,
         analysis,
@@ -900,6 +915,9 @@ pub fn context_actions(
     units: &BTreeSet<UnitId>,
 ) -> Option<Command> {
     let mut command = None;
+    if ui.add_enabled(!units.is_empty(),egui::Button::new("反转加工方向（画布双击）")).clicked() {command=Some(Command::Reverse(units.clone()));}
+    if let Some(kind)=crate::cam_manual::menu(ui,state,Some(units)) {command=Some(Command::Reset(kind,Some(units.clone())));}
+    ui.weak("拖动画布红箭头设置起点；开放链选端点。");
     ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(!units.is_empty(), egui::Button::new("定位所选"))
@@ -1222,6 +1240,8 @@ pub fn execute(
             state.cam_workspace.ui.sidebar_open = true;
             state.cam_workspace.ui.pane = LeftPane::Arrangement;
         }
+        Command::Reverse(units) => crate::cam_manual::reverse_units(state,&units),
+        Command::Reset(kind,units) => crate::cam_manual::reset(state,kind,units),
         Command::EndFace(units) => {
             if let Some(tube)=&state.analysis.tube_section {
                 match crate::cam_end::Editor::new(units,&state.machining,&state.cam,tube) {

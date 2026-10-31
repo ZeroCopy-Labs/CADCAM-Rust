@@ -56,6 +56,7 @@ mod cam_rect;
 mod cam_sync;
 mod cam_setup;
 mod cam_end;
+mod cam_manual;
 mod cam_timeline;
 mod cam_toolhead;
 mod cam_ui;
@@ -1331,6 +1332,7 @@ fn selection_input(
         selection.hover_index = 0;
         selection.filter = Default::default();
         selection.clear_grips();
+        state.cam_workspace.last_manual_click=None;
     }
     selection.selected.retain(|id| valid.contains(id));
     if space.mode != SpaceMode::Cad || !state.cad_command.is_active() {
@@ -1346,9 +1348,11 @@ fn selection_input(
         selection.drag_start = None;
         selection.drag_current = None;
         selection.reorder_clicks = None;
+        state.cam_workspace.manual_drag = None;
         return Ok(());
     }
     let Some(cursor) = window.cursor_position() else {
+        state.cam_workspace.manual_drag = None;
         selection.ellipse_drag = None;
         selection.clear_grips();
         if state.dynamic_input.enabled && state.cad_command.is_active() {
@@ -1369,6 +1373,9 @@ fn selection_input(
         || state.cam_parameters.blocking()
         || context.egui_wants_pointer_input()
         || context.egui_is_using_pointer();
+    let (camera, camera_transform) = camera.into_inner();
+    if cam_manual::pointer(&mut state,&mut selection,&keys,camera,camera_transform,cursor,&mouse,
+        space.mode==SpaceMode::Cam && !ui_active) { return Ok(()); }
     if ui_active {
         selection.ellipse_drag = None;
         selection.clear_grips();
@@ -1387,7 +1394,6 @@ fn selection_input(
         selection.reorder_clicks = None;
         return Ok(());
     }
-    let (camera, camera_transform) = camera.into_inner();
     if space.mode == SpaceMode::Cad && !state.cad_command.is_active() {
         let mut hits: Vec<_> = projected_grips(&state, &selection, camera, camera_transform)
             .into_iter()
@@ -1646,6 +1652,10 @@ fn selection_input(
                 }
                 SpaceMode::Cam => {
                     let hit = selection.hovered().and_then(|entity_id| state.cam.unit_for_entity(entity_id));
+                    if !shift && !ctrl {
+                        if let Some(unit)=hit {cam_manual::click(&mut state,unit,cursor);}
+                        else {state.cam_workspace.last_manual_click=None;}
+                    } else {state.cam_workspace.last_manual_click=None;}
                     if shift {
                         if let Some(id) = hit {
                             selection.cam_selected.insert(id);
@@ -1659,6 +1669,7 @@ fn selection_input(
                 }
             }
         } else {
+            state.cam_workspace.last_manual_click=None;
             match space.mode {
                 SpaceMode::Cad => {
                     let chosen = box_select(&mut state, camera, camera_transform, start, end)

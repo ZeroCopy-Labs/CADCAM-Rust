@@ -197,6 +197,12 @@ pub fn operations(
     analysis: &crate::cam_analysis::CamAnalysis,
     default_z: f64,
 ) -> Vec<Operation> {
+    // A split/reordered fly pass cannot preserve an explicitly chosen start or direction.
+    let manual_order = analysis.groups.iter().find(|g|g.id==group.group_id)
+        .is_some_and(|g|analysis.manual_orders.contains_key(&(g.left_section,g.right_section)));
+    if manual_order || group.units.iter().any(|unit| analysis.path_overrides.contains_key(&unit.unit_id)) {
+        return group.units.iter().map(ordinary).collect();
+    }
     let mut serial = 0;
     if !config.rectangular_enabled || overcut > 1e-9 {
         return contour_operations(

@@ -571,7 +571,7 @@ pub fn build_trajectory(
                 ));
             }
             if let Some(arc) = arc_cut_info(display, cam, unit, &poses, center_y, center_z, height)
-                .filter(|_| operation.fly.is_none())
+                .filter(|_| operation.fly.is_none() && !analysis.path_overrides.get(&unit.unit_id).is_some_and(|c|c.start.is_some()))
             {
                 if arc.full_circle && poses.len() >= 4 {
                     let mid = poses[arc.mid_index];
@@ -1081,7 +1081,7 @@ fn build_without_tube_section(
 
     for group in &analysis.plan.groups {
         for unit in &group.units {
-            let Some(mut path) = oriented_unit_path(display, cam, unit.unit_id, unit.direction)
+            let Some(mut path) = oriented_unit_path_from(display, cam, unit.unit_id, unit.direction, Some(unit.start_point))
             else {
                 continue;
             };
@@ -1282,6 +1282,47 @@ fn arc_cut_info(
 enum PoseMode {
     Rotating,
     Radial,
+}
+
+/// Pair raw samples with the same corrected workpiece positions used by ordinary machining.
+/// The drag gesture stores the raw position, so later Z/config changes cannot bake in compensation.
+pub fn entry_candidates(
+    unit: &crate::cam_analysis::PlanUnit,
+    display: &DisplayData,
+    cam: &CamModel,
+    analysis: &CamAnalysis,
+    config: RotaryConfig,
+) -> Option<Vec<([f64; 3], [f64; 3])>> {
+    let path = oriented_unit_path(display, cam, unit.unit_id, crate::cam_analysis::UnitDirection::Forward)?;
+    let height = analysis.z_offset(unit.unit_id, config.machining_z_offset);
+    let Some(section) = analysis.tube_section.as_ref() else {
+        return Some(path.into_iter().map(|p| (p,[p[0],p[1],p[2]+height])).collect());
+    };
+    let side = analysis.end_cut_side(unit.unit_id);
+    let wall = config.end_cut_correction && side != EndCutSide::Section;
+    let slopes = if wall {
+        Some(if let Some(plane) = analysis.section_for_unit(unit.unit_id).and_then(|s|s.reference_plane) {
+            plane.slopes
+        } else if unit.machining_cut { section_cut_direction(&path,section).ok()? }
+        else { fit_cut_direction(&path).ok()? })
+    } else { None };
+    path.into_iter().map(|p| {
+        let (raw,mode) = if unit.machining_cut { section_point_pose(p,section) } else {
+            let mode = pose_mode(unit,analysis,section,cam);
+            (if mode==PoseMode::Radial {radial_angle_degrees(p,section)} else {raw_angle_degrees(unit.zone,p,section)},mode)
+        };
+        let angle=wrap_angle_180(raw+wrap_angle_180(config.a_offset_degrees));
+        let mut pose=match mode {
+            PoseMode::Radial=>radial_pose(p,section.center_y,section.center_z,angle),
+            PoseMode::Rotating=>pose_from_point(p,section.center_y,section.center_z,angle),
+        };
+        if let Some(slopes)=slopes {
+            pose.x+=crate::cam_wall::end_cut_allowance(section,config.wall_thickness,p,[pose.x,pose.y,pose.z,pose.a],slopes,side).ok()?;
+        }
+        pose.z+=height;
+        let corrected=crate::cam_view::workpiece([pose.x,pose.y,pose.z],pose.a,Some([section.center_y,section.center_z]));
+        Some((p,corrected))
+    }).collect()
 }
 
 fn pose_mode(
