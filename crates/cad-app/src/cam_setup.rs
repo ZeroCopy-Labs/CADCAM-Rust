@@ -107,7 +107,7 @@ pub fn arrangements(ui: &mut egui::Ui, state: &mut ViewerState) -> Option<CamAna
     egui::CollapsingHeader::new("端面与成品段配对").id_salt("cam_part_boundaries").show(ui, |ui| {
         if analysis.tube_section.is_none() { ui.weak("未指定方管截面，当前使用普通单元排序。" ); }
         for (index, candidate) in analysis.machining_candidates.iter().enumerate() {
-            if analysis.machining_sections.iter().any(|s| s.unit_id == candidate.unit_id) { continue; }
+            if analysis.section_for_unit(candidate.unit_id).is_some() { continue; }
             ui.group(|ui| {
                 ui.label(format!("候选 · X {:.2} … {:.2}", candidate.x_min, candidate.x_max))
                     .on_hover_text(format!("绕数 {} · 覆盖缺口 {} · 偏差 {:.3}", candidate.winding, candidate.coverage_gap_bins, candidate.maximum_deviation));
@@ -118,7 +118,7 @@ pub fn arrangements(ui: &mut egui::Ui, state: &mut ViewerState) -> Option<CamAna
             });
         }
         if analysis.machining_sections.is_empty() {
-            ui.weak("尚无端面，可在画布选择闭合单元后右键指定。" );
+            ui.weak("尚无端面，可选择单元后右键指定；断开片段可作为同一个端面。" );
         }
         for (index, section) in analysis.machining_sections.iter().enumerate() {
             ui.push_id(section.unit_id.0, |ui| {

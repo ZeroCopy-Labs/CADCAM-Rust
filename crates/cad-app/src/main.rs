@@ -55,6 +55,7 @@ mod cam_parameters;
 mod cam_rect;
 mod cam_sync;
 mod cam_setup;
+mod cam_end;
 mod cam_timeline;
 mod cam_toolhead;
 mod cam_ui;
@@ -1091,6 +1092,15 @@ fn draw_scene(
     if space.mode == SpaceMode::Cam {
         cam_workspace::prepare(&mut state);
     }
+    if space.mode == SpaceMode::Cam {
+        if let (Some(editor), Some(tube)) = (&state.cam_parameters.end_editor, &state.analysis.tube_section) {
+            if let Ok(plane) = editor.plane() {
+                for pair in plane.outline(tube).windows(2) {
+                    selected_gizmos.line(state.view.point(pair[0]),state.view.point(pair[1]),Color::srgb(0.8,0.45,1.0));
+                }
+            }
+        }
+    }
     let text_ids: BTreeSet<_> = state
         .display
         .entities
@@ -2058,6 +2068,7 @@ fn entity_info_ui(ui: &mut egui::Ui, entity: &display::DisplayEntity, scope: &st
 
 #[derive(Default)]
 struct CamAnalysisUiAction {
+    logical_face: Option<(BTreeSet<cam::UnitId>, cam_end::Plane)>,
     locate_unit: Option<cam::UnitId>,
     pair_sections: Option<(cam::UnitId, cam::UnitId)>,
     reset_pairs: bool,
@@ -2100,6 +2111,12 @@ fn apply_cam_analysis(state: &mut ViewerState, cam_action: CamAnalysisUiAction) 
     };
     let mut cam_input_changed = false;
     let mut pairing_error = None;
+    if let Some((members,plane)) = cam_action.logical_face {
+        match state.analysis.apply_logical_face(members,plane,&state.machining,&state.cam) {
+            Ok(()) => cam_input_changed = true,
+            Err(error) => pairing_error = Some(error),
+        }
+    }
     {
         let ViewerState {
             machining: display,
@@ -2111,7 +2128,7 @@ fn apply_cam_analysis(state: &mut ViewerState, cam_action: CamAnalysisUiAction) 
             let mut candidate = analysis.clone();
             let mut valid = true;
             for id in units {
-                let exists = candidate.machining_sections.iter().any(|s| s.unit_id == id);
+                let exists = candidate.section_for_unit(id).is_some();
                 if enabled && !exists {
                     valid &= candidate.apply_manual_machining_section(id, display, cam);
                 } else if !enabled && exists {
@@ -2127,7 +2144,7 @@ fn apply_cam_analysis(state: &mut ViewerState, cam_action: CamAnalysisUiAction) 
         }
         if let Some((units, trim)) = cam_action.batch_trims {
             for id in units {
-                if analysis.machining_sections.iter().any(|s| s.unit_id == id) {
+                if analysis.section_for_unit(id).is_some() {
                     analysis.set_trim_section(id, trim, display, cam);
                     cam_input_changed = true;
                 }

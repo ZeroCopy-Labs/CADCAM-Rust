@@ -352,7 +352,7 @@ pub fn build_trajectory(
             if config.end_cut_correction
                 && unit.machining_cut
                 && side == EndCutSide::Section
-                && !analysis.trim_sections.contains(&unit.unit_id)
+                && !analysis.section_for_unit(unit.unit_id).is_some_and(|face| analysis.trim_sections.contains(&face.unit_id))
             {
                 return MachineTrajectory {
                     error: Some(format!(
@@ -461,7 +461,9 @@ pub fn build_trajectory(
             let mut cut_slopes = None;
             if wall_cut {
                 let source = &path[..source_point_count];
-                let direction = if unit.machining_cut {
+                let direction = if let Some(plane) = analysis.section_for_unit(unit.unit_id).and_then(|face| face.reference_plane) {
+                    Ok(plane.slopes)
+                } else if unit.machining_cut {
                     section_cut_direction(source, section)
                 } else {
                     fit_cut_direction(source).map_err(str::to_string)
@@ -658,6 +660,27 @@ pub fn build_trajectory(
     }
 
     if config.end_cut_correction {
+        // Composite faces validate the full compensated reference, never a single fragment's artificial closure.
+        for face in analysis.machining_sections.iter().filter(|face| face.reference_plane.is_some()) {
+            let side = analysis.end_cut_side(face.unit_id);
+            if side == EndCutSide::Section { continue; }
+            if let Some(mut reference) = analysis.section_path(face.unit_id, display, cam) {
+                for point in &mut reference {
+                    let (angle, mode) = section_point_pose(*point, section);
+                    let angle = wrap_angle_180(angle + wrap_angle_180(config.a_offset_degrees));
+                    let pose = match mode {
+                        PoseMode::Radial => radial_pose(*point, center_y, center_z, angle),
+                        PoseMode::Rotating => pose_from_point(*point, center_y, center_z, angle),
+                    };
+                    match crate::cam_wall::end_cut_allowance(section, config.wall_thickness, *point,
+                        [pose.x,pose.y,pose.z,pose.a], face.reference_plane.unwrap().slopes, side) {
+                        Ok(extra) => point[0] += extra,
+                        Err(error) => return MachineTrajectory { error:Some(error), ..Default::default() },
+                    }
+                }
+                corrected_sections.insert(face.unit_id, reference);
+            }
+        }
         for group in &analysis.groups {
             if let (Some(left), Some(right)) = (group.left_section, group.right_section) {
                 let (Some(l), Some(r)) = (

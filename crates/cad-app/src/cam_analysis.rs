@@ -378,6 +378,7 @@ pub struct MachiningSectionCandidate {
 pub struct MachiningSection {
     pub unit_id: UnitId,
     pub boundary_units: Vec<UnitId>,
+    pub reference_plane: Option<crate::cam_end::Plane>,
     pub x_min: f64,
     pub x_max: f64,
     pub winding: i32,
@@ -500,6 +501,7 @@ pub struct CamAnalysis {
     pub manual_orders: BTreeMap<(Option<UnitId>, Option<UnitId>), Vec<UnitId>>,
     pub pending_arrangements: Vec<String>,
     pub z_overrides: BTreeMap<UnitId, f64>,
+    pub logical_faces: BTreeMap<UnitId, crate::cam_end::LogicalFace>,
 }
 
 /// Formal machining choices only; paths, fitted candidates and trajectories are rebuilt.
@@ -516,6 +518,8 @@ pub struct MachiningSetup {
     pub pending: Vec<String>,
     #[serde(default)]
     pub z_overrides: BTreeMap<UnitId, f64>,
+    #[serde(default)]
+    pub logical_faces: BTreeMap<UnitId, crate::cam_end::LogicalFace>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -547,6 +551,7 @@ impl Default for CamAnalysis {
             manual_orders: BTreeMap::new(),
             pending_arrangements: Vec::new(),
             z_overrides: BTreeMap::new(),
+            logical_faces: BTreeMap::new(),
         }
     }
 }
@@ -576,6 +581,7 @@ impl CamAnalysis {
             trims: self.trim_sections.clone(),
             pending: self.pending_arrangements.clone(),
             z_overrides: self.z_overrides.clone(),
+            logical_faces: self.logical_faces.clone(),
             orders: self
                 .manual_orders
                 .iter()
@@ -631,6 +637,12 @@ impl CamAnalysis {
                 return Err("项目方管截面参数无效".into());
             }
         }
+        let mut face_members = BTreeSet::new();
+        for (anchor, face) in &setup.logical_faces {
+            if face.members.first() != Some(anchor) || !face.plane.valid() || face.members.iter().any(|id| !face_members.insert(*id)) {
+                return Err("项目逻辑端面的成员或参考面无效".into());
+            }
+        }
         let units: BTreeSet<_> = cam.units.iter().map(|u| u.id).collect();
         let refs: Vec<_> = setup
             .sections
@@ -638,6 +650,7 @@ impl CamAnalysis {
             .copied()
             .chain(setup.pairs.iter().flat_map(|(l, r)| [*l, *r]))
             .chain(setup.trims.iter().copied())
+            .chain(setup.logical_faces.values().flat_map(|f| f.members.iter().copied()))
             .chain(
                 setup
                     .orders
@@ -663,6 +676,7 @@ impl CamAnalysis {
                 .collect(),
             pending_arrangements: setup.pending,
             z_overrides: setup.z_overrides,
+            logical_faces: setup.logical_faces,
             ..Default::default()
         };
         if reconcile {
@@ -697,6 +711,15 @@ impl CamAnalysis {
             pending_arrangements: self.pending_arrangements.clone(),
             ..Default::default()
         };
+        let mut invalid_faces = BTreeSet::new();
+        for (anchor, face) in &self.logical_faces {
+            if face.members.iter().all(|id| valid(*id)) {
+                next.logical_faces.insert(*anchor, face.clone());
+            } else {
+                invalid_faces.insert(*anchor);
+                next.pending_arrangements.push(format!("逻辑端面 #{:08X} 有成员被拆分、删除或排除，已取消该端面，请重新指定",anchor.0));
+            }
+        }
         for section in &self.machining_sections {
             if !valid(section.unit_id) {
                 next.pending_arrangements.push(format!(
@@ -715,7 +738,7 @@ impl CamAnalysis {
             }
         }
         for (id, enabled) in &self.section_overrides {
-            if valid(*id) {
+            if valid(*id) && !invalid_faces.contains(id) {
                 next.section_overrides.insert(*id, *enabled);
             } else {
                 next.pending_arrangements
@@ -723,7 +746,7 @@ impl CamAnalysis {
             }
         }
         for (l, r) in &self.section_pairs {
-            if valid(*l) && valid(*r) {
+            if valid(*l) && valid(*r) && !invalid_faces.contains(l) && !invalid_faces.contains(r) {
                 next.section_pairs.push((*l, *r));
             } else {
                 next.pending_arrangements
@@ -731,7 +754,7 @@ impl CamAnalysis {
             }
         }
         for id in &self.trim_sections {
-            if valid(*id) {
+            if valid(*id) && !invalid_faces.contains(id) {
                 next.trim_sections.insert(*id);
             } else {
                 next.pending_arrangements
@@ -740,7 +763,7 @@ impl CamAnalysis {
         }
         // Numeric group IDs change after edits; boundaries are the stable group key.
         for (key, order) in &self.manual_orders {
-            if key.0.is_some_and(|id| !valid(id)) || key.1.is_some_and(|id| !valid(id)) {
+            if key.0.is_some_and(|id| !valid(id) || invalid_faces.contains(&id)) || key.1.is_some_and(|id| !valid(id) || invalid_faces.contains(&id)) {
                 next.pending_arrangements
                     .push("手动排序所属的端面组已失效，请重新安排".into());
                 continue;
@@ -766,7 +789,7 @@ impl CamAnalysis {
             }
         }
         for (id, enabled) in &next.section_overrides {
-            if *enabled && !next.machining_sections.iter().any(|s| s.unit_id == *id) {
+            if *enabled && !next.machining_sections.iter().any(|s| s.boundary_units.contains(id)) {
                 next.pending_arrangements.push(format!(
                     "单元 #{:08X} 的人工断面指定不再满足当前截面/路径条件",
                     id.0
@@ -789,7 +812,7 @@ impl CamAnalysis {
             let before = order.len();
             order.retain(|id| {
                 group.is_some_and(|g| g.units.contains(id))
-                    && !next.machining_sections.iter().any(|s| s.unit_id == *id)
+                    && !next.machining_sections.iter().any(|s| s.boundary_units.contains(id))
             });
             if order.len() != before {
                 next.pending_arrangements
@@ -845,7 +868,37 @@ impl CamAnalysis {
         }
     }
 
+    pub fn section_for_unit(&self, unit: UnitId) -> Option<&MachiningSection> {
+        self.machining_sections.iter().find(|s| s.boundary_units.contains(&unit))
+    }
+    pub fn section_path(&self, unit: UnitId, display: &DisplayData, cam: &CamModel) -> Option<Vec<[f64;3]>> {
+        let face = self.section_for_unit(unit)?;
+        if let (Some(plane), Some(tube)) = (face.reference_plane, self.tube_section.as_ref()) {
+            let boundary = TubeBoundary::new(tube);
+            let mut points:Vec<_> = boundary.samples.iter().map(|s| {
+                let (y,z)=(s.y+tube.center_y,s.z+tube.center_z); [plane.x(y,z),y,z]
+            }).collect();
+            if let Some(first)=points.first().copied() {points.push(first);}
+            Some(points)
+        } else { ordered_unit_points(display,cam,face.unit_id) }
+    }
+    pub fn apply_logical_face(&mut self, members:BTreeSet<UnitId>, plane:crate::cam_end::Plane, display:&DisplayData, cam:&CamModel) -> Result<(),String> {
+        if self.tube_section.is_none() || members.is_empty() || !plane.valid() {return Err("请指定方管截面、成员及有效参考面".into());}
+        crate::cam_end::points(display,cam,&members)?;
+        if self.logical_faces.values().any(|face| !face.members.is_disjoint(&members)) {
+            return Err("所选成员已属于逻辑端面，请先取消原端面再重新组合".into());
+        }
+        let affected:BTreeSet<_>=self.machining_sections.iter().filter(|s|s.boundary_units.iter().any(|id|members.contains(id))).map(|s|s.unit_id).collect();
+        self.section_pairs.retain(|(l,r)|!affected.contains(l)&&!affected.contains(r));
+        self.trim_sections.retain(|id|!affected.contains(id));
+        for id in &members {self.section_overrides.remove(id);}
+        self.logical_faces.insert(*members.first().unwrap(),crate::cam_end::LogicalFace{members,plane});
+        self.rebuild_after_tube(display,cam);
+        Ok(())
+    }
+
     pub fn end_cut_side(&self, unit: UnitId) -> EndCutSide {
+        let unit=self.section_for_unit(unit).map(|s|s.unit_id).unwrap_or(unit);
         for group in &self.groups {
             if group.left_section.is_some() && group.right_section.is_some() {
                 if group.left_section == Some(unit) {
@@ -869,12 +922,15 @@ impl CamAnalysis {
         if left == right
             || ![left, right]
                 .iter()
-                .all(|id| self.machining_sections.iter().any(|s| s.unit_id == *id))
+                .all(|id| self.machining_sections.iter().any(|s| s.boundary_units.contains(id)))
         {
             return Err("请选择两个不同的加工断面".to_string());
         }
-        let l = ordered_unit_points(display, cam, left).ok_or("左断面路径不完整")?;
-        let r = ordered_unit_points(display, cam, right).ok_or("右断面路径不完整")?;
+        let left=self.section_for_unit(left).map(|s|s.unit_id).unwrap_or(left);
+        let right=self.section_for_unit(right).map(|s|s.unit_id).unwrap_or(right);
+        if left == right { return Err("请选择两个不同的逻辑端面".into()); }
+        let l = self.section_path(left,display,cam).ok_or("左断面路径不完整")?;
+        let r = self.section_path(right,display,cam).ok_or("右断面路径不完整")?;
         check_boundary_pair(&l, &r)?;
         self.section_overrides.insert(left, true);
         self.section_overrides.insert(right, true);
@@ -903,6 +959,7 @@ impl CamAnalysis {
         display: &DisplayData,
         cam: &CamModel,
     ) {
+        let unit=self.section_for_unit(unit).map(|s|s.unit_id).unwrap_or(unit);
         if trim {
             self.section_overrides.insert(unit, true);
             self.trim_sections.insert(unit);
@@ -965,13 +1022,14 @@ impl CamAnalysis {
         if self
             .machining_sections
             .iter()
-            .any(|section| section.unit_id == candidate.unit_id)
+            .any(|section| section.boundary_units.contains(&candidate.unit_id))
         {
             return;
         }
         self.machining_sections.push(MachiningSection {
             unit_id: candidate.unit_id,
             boundary_units: vec![candidate.unit_id],
+            reference_plane: None,
             x_min: candidate.x_min,
             x_max: candidate.x_max,
             winding: candidate.winding,
@@ -998,7 +1056,7 @@ impl CamAnalysis {
             || self
                 .machining_sections
                 .iter()
-                .any(|section| section.unit_id == unit_id)
+                .any(|section| section.boundary_units.contains(&unit_id))
         {
             return false;
         }
@@ -1020,6 +1078,7 @@ impl CamAnalysis {
         self.machining_sections.push(MachiningSection {
             unit_id,
             boundary_units: vec![unit_id],
+            reference_plane: None,
             x_min,
             x_max,
             winding: 1,
@@ -1043,7 +1102,11 @@ impl CamAnalysis {
         display: &DisplayData,
         cam: &CamModel,
     ) -> bool {
+        let unit_id=self.section_for_unit(unit_id).map(|s|s.unit_id).unwrap_or(unit_id);
         let before = self.machining_sections.len();
+        if let Some(face)=self.logical_faces.remove(&unit_id) {
+            for member in face.members {self.section_overrides.insert(member,false);}
+        }
         self.section_overrides.insert(unit_id, false);
         self.machining_sections
             .retain(|section| section.unit_id != unit_id);
@@ -1179,6 +1242,7 @@ impl CamAnalysis {
                 self.machining_sections.push(MachiningSection {
                     unit_id: candidate.unit_id,
                     boundary_units: vec![candidate.unit_id],
+            reference_plane: None,
                     x_min: candidate.x_min,
                     x_max: candidate.x_max,
                     winding: candidate.winding,
@@ -1195,7 +1259,7 @@ impl CamAnalysis {
         self.machining_sections
             .retain(|s| self.section_overrides.get(&s.unit_id) != Some(&false));
         for (id, enabled) in &self.section_overrides {
-            if !enabled || self.machining_sections.iter().any(|s| s.unit_id == *id) {
+            if !enabled || self.machining_sections.iter().any(|s| s.boundary_units.contains(id)) {
                 continue;
             }
             if cam.unit(*id).is_some_and(|u| u.closed) {
@@ -1203,6 +1267,7 @@ impl CamAnalysis {
                     self.machining_sections.push(MachiningSection {
                         unit_id: *id,
                         boundary_units: vec![*id],
+                        reference_plane: None,
                         x_min,
                         x_max,
                         winding: 1,
@@ -1217,6 +1282,19 @@ impl CamAnalysis {
         }
         self.machining_sections
             .sort_by(|a, b| a.x_min.total_cmp(&b.x_min));
+        let members:BTreeSet<_>=self.logical_faces.values().flat_map(|f|f.members.iter().copied()).collect();
+        self.machining_sections.retain(|s|!members.contains(&s.unit_id));
+        for (anchor,face) in &self.logical_faces {
+            if face.members.iter().any(|id| cam.unit(*id).is_none()) {continue;}
+            let reference:Vec<_>=TubeBoundary::new(&section).samples.iter().map(|s| {
+                let (y,z)=(s.y+section.center_y,s.z+section.center_z); [face.plane.x(y,z),y,z]
+            }).collect();
+            let mut zone_mask=[false;16];
+            for id in &face.members {if let Some(p)=self.zone_profiles.get(id) {for(i,touched)in p.touched_zones.iter().enumerate(){zone_mask[i]|=*touched;}}}
+            self.machining_sections.push(MachiningSection {unit_id:*anchor,boundary_units:face.members.iter().copied().collect(),reference_plane:Some(face.plane),
+                x_min:reference.iter().map(|p|p[0]).fold(f64::INFINITY,f64::min),x_max:reference.iter().map(|p|p[0]).fold(f64::NEG_INFINITY,f64::max),winding:0,zone_mask});
+        }
+        self.machining_sections.sort_by(|a,b|a.x_min.total_cmp(&b.x_min));
         self.rebuild_groups(display, cam);
         self.rebuild_intervals();
         self.rebuild_plan(display, cam);
@@ -1234,7 +1312,7 @@ impl CamAnalysis {
                     .units
                     .iter()
                     .copied()
-                    .filter(|id| !self.machining_sections.iter().any(|s| s.unit_id == *id))
+                    .filter(|id| !self.machining_sections.iter().any(|s| s.boundary_units.contains(id)))
                     .collect(),
             })
             .collect();
@@ -1243,19 +1321,20 @@ impl CamAnalysis {
     fn rebuild_groups(&mut self, display: &DisplayData, cam: &CamModel) {
         self.groups.clear();
         self.grouping_errors.clear();
-        let ids: BTreeSet<_> = self.machining_sections.iter().map(|s| s.unit_id).collect();
-        self.trim_sections.retain(|id| ids.contains(id));
+        let anchors: BTreeSet<_> = self.machining_sections.iter().map(|s|s.unit_id).collect();
+        let ids:BTreeSet<_>=self.machining_sections.iter().flat_map(|s|s.boundary_units.iter().copied()).collect();
+        self.trim_sections.retain(|id| anchors.contains(id));
         self.section_pairs.retain(|(l, r)| {
-            ids.contains(l)
-                && ids.contains(r)
+            anchors.contains(l)
+                && anchors.contains(r)
                 && !self.trim_sections.contains(l)
                 && !self.trim_sections.contains(r)
         });
-        let paths: BTreeMap<_, _> = ids
+        let paths: BTreeMap<_, _> = anchors
             .iter()
-            .filter_map(|id| ordered_unit_points(display, cam, *id).map(|p| (*id, p)))
+            .filter_map(|id| self.section_path(*id,display,cam).map(|p| (*id,p)))
             .collect();
-        for id in &ids {
+        for id in &anchors {
             if !paths.contains_key(id) {
                 self.grouping_errors
                     .push(format!("断面 #{:08X} 的路径不完整", id.0));
@@ -1273,17 +1352,15 @@ impl CamAnalysis {
             .map(|s| s.unit_id)
             .collect();
         automatic.sort_by(|l, r| {
-            unit_x_center(display, cam, *l)
-                .unwrap_or(0.0)
-                .total_cmp(&unit_x_center(display, cam, *r).unwrap_or(0.0))
+            paths.get(l).map(|p|p.iter().map(|v|v[0]/p.len() as f64).sum::<f64>()).unwrap_or(0.0)
+                .total_cmp(&paths.get(r).map(|p|p.iter().map(|v|v[0]/p.len() as f64).sum::<f64>()).unwrap_or(0.0))
                 .then_with(|| l.cmp(r))
         });
         let mut pairs = self.section_pairs.clone();
         pairs.extend(automatic.chunks_exact(2).map(|p| (p[0], p[1])));
         pairs.sort_by(|(l, _), (r, _)| {
-            unit_x_center(display, cam, *l)
-                .unwrap_or(0.0)
-                .total_cmp(&unit_x_center(display, cam, *r).unwrap_or(0.0))
+            paths.get(l).map(|p|p.iter().map(|v|v[0]/p.len() as f64).sum::<f64>()).unwrap_or(0.0)
+                .total_cmp(&paths.get(r).map(|p|p.iter().map(|v|v[0]/p.len() as f64).sum::<f64>()).unwrap_or(0.0))
         });
         for (left, right) in pairs {
             let (Some(l), Some(r)) = (paths.get(&left), paths.get(&right)) else {
@@ -1301,7 +1378,7 @@ impl CamAnalysis {
                 x_end: r.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max),
                 left_section: Some(left),
                 right_section: Some(right),
-                units: vec![left, right],
+                units: self.section_for_unit(left).unwrap().boundary_units.iter().chain(&self.section_for_unit(right).unwrap().boundary_units).copied().collect(),
                 zone_groups: Vec::new(),
             });
         }
@@ -1450,7 +1527,7 @@ impl CamAnalysis {
                             .then_with(|| left.cmp(right))
                     });
                     for unit_id in units {
-                        if self.machining_sections.iter().any(|s| s.unit_id == unit_id) {
+                        if self.machining_sections.iter().any(|s| s.boundary_units.contains(&unit_id)) {
                             continue;
                         }
                         planned.push(PlanUnit {
@@ -1472,7 +1549,7 @@ impl CamAnalysis {
                         if !self
                             .machining_sections
                             .iter()
-                            .any(|s| s.unit_id == *unit_id)
+                            .any(|s| s.boundary_units.contains(unit_id))
                         {
                             units.push((*unit_id, zone_group.zone));
                         }
@@ -1515,11 +1592,13 @@ impl CamAnalysis {
                 group
                     .units
                     .iter()
-                    .copied()
-                    .filter(|id| self.machining_sections.iter().any(|s| s.unit_id == *id))
-                    .collect()
+                    .filter_map(|id| self.section_for_unit(*id).map(|s| s.unit_id))
+                    .collect::<BTreeSet<_>>().into_iter().collect()
             };
-            for section_unit in cuts {
+            for section_anchor in cuts {
+                let members=self.section_for_unit(section_anchor).map(|s|s.boundary_units.clone()).unwrap_or_default();
+                let mut boundary_cuts=Vec::new();
+                for section_unit in members {
                 let zone = self
                     .zone_profiles
                     .get(&section_unit)
@@ -1534,12 +1613,10 @@ impl CamAnalysis {
                     start_point: [0.0; 3],
                     end_point: [0.0; 3],
                 };
-                if group.left_section == Some(section_unit) {
-                    planned.insert(0, cut);
-                } else {
-                    planned.push(cut);
-                }
+                boundary_cuts.push(cut);
                 next_order += 1;
+                }
+                if group.left_section == Some(section_anchor) {planned.splice(0..0,boundary_cuts);} else {planned.extend(boundary_cuts);}
             }
 
             if !planned.is_empty() {
@@ -1617,14 +1694,8 @@ impl CamAnalysis {
             .iter()
             .find(|g| g.id == group_id)
             .and_then(|g| g.left_section);
-        let Some(group) = self
-            .plan
-            .groups
-            .iter_mut()
-            .find(|group| group.group_id == group_id)
-        else {
-            return false;
-        };
+        let left_members = left_section.and_then(|id| self.section_for_unit(id)).map(|s|s.boundary_units.len()).unwrap_or(0);
+        let Some(group) = self.plan.groups.iter_mut().find(|group| group.group_id == group_id) else { return false; };
         if from >= group.units.len()
             || to > group.units.len()
             || from == to
@@ -1633,13 +1704,7 @@ impl CamAnalysis {
             return false;
         }
         let unit = group.units.remove(from);
-        let first = usize::from(
-            left_section.is_some()
-                && group
-                    .units
-                    .first()
-                    .is_some_and(|u| Some(u.unit_id) == left_section),
-        );
+        let first = left_members;
         let last = group
             .units
             .iter()
@@ -1684,7 +1749,7 @@ impl CamAnalysis {
                 unit.order = order;
                 order += 1;
                 let entry = if let Some(section) = &self.tube_section {
-                    if unit.machining_cut {
+                    if unit.machining_cut && cam.unit(unit.unit_id).is_some_and(|u|u.closed) {
                         choose_section_entry(
                             display,
                             cam,
@@ -2000,7 +2065,7 @@ fn maximum_coverage_gap(bins: &[bool; BOUNDARY_BINS]) -> usize {
         .max(BOUNDARY_BINS - (last - first + 1))
 }
 
-fn ordered_unit_points(
+pub(crate) fn ordered_unit_points(
     display: &DisplayData,
     cam: &CamModel,
     unit_id: UnitId,

@@ -10,6 +10,7 @@ use crate::{cam::UnitId, cam_analysis::CamAnalysis, SelectionState, ViewerState}
 pub struct Controls {
     context: Option<(egui::Pos2, BTreeSet<UnitId>)>,
     editor: Option<Editor>,
+    pub end_editor: Option<crate::cam_end::Editor>,
     epoch: Option<(u64, u64, u64)>,
     undo: Vec<Change>,
     redo: Vec<Change>,
@@ -53,10 +54,11 @@ impl Controls {
     pub fn dismiss(&mut self) {
         self.context = None;
         self.editor = None;
+        self.end_editor = None;
     }
 
     pub fn blocking(&self) -> bool {
-        self.context.is_some() || self.editor.is_some()
+        self.context.is_some() || self.editor.is_some() || self.end_editor.is_some()
     }
 
     pub fn begin(&mut self, units: &BTreeSet<UnitId>, analysis: &CamAnalysis, default: f64) {
@@ -397,6 +399,15 @@ pub fn ui(
         if close || !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             state.cam_parameters.editor = None;
         }
+    }
+    if let Some(editor) = &mut state.cam_parameters.end_editor {
+        let (close, plane) = editor.ui(ctx);
+        if let Some(plane) = plane {
+            command = Some(crate::cam_ui::Command::Analysis(crate::CamAnalysisUiAction {
+                logical_face: Some((editor.units.clone(), plane)), ..Default::default()
+            }));
+        }
+        if close { state.cam_parameters.end_editor = None; }
     }
     if let Some(action) = action {
         apply(state, action);

@@ -57,6 +57,7 @@ pub enum Command {
     Top,
     Clear,
     Settings,
+    EndFace(BTreeSet<UnitId>),
     GCode,
     Export,
     Validate,
@@ -842,7 +843,7 @@ fn inspector(
                 .analysis
                 .machining_sections
                 .iter()
-                .position(|s| s.unit_id == *id);
+                .position(|s| s.boundary_units.contains(id));
             crate::cam_unit_info_ui(
                 ui,
                 unit,
@@ -917,13 +918,16 @@ pub fn context_actions(
         .analysis
         .machining_sections
         .iter()
-        .map(|s| s.unit_id)
+        .flat_map(|s| s.boundary_units.iter().copied())
         .collect();
     let closed = !units.is_empty()
         && units
             .iter()
             .all(|id| state.cam.unit(*id).is_some_and(|u| u.closed));
     ui.horizontal_wrapped(|ui| {
+        if ui.add_enabled(!units.is_empty() && state.analysis.tube_section.is_some(),egui::Button::new("作为同一个端面…")).clicked() {
+            command = Some(Command::EndFace(units.clone()));
+        }
         if ui
             .add_enabled(
                 closed && state.analysis.tube_section.is_some(),
@@ -965,7 +969,7 @@ pub fn context_actions(
         .add_enabled(
             units
                 .iter()
-                .any(|id| state.analysis.trim_sections.contains(id)),
+                .any(|id| state.analysis.section_for_unit(*id).is_some_and(|s|state.analysis.trim_sections.contains(&s.unit_id))),
             egui::Button::new("取消仅修边"),
         )
         .clicked()
@@ -979,12 +983,12 @@ pub fn context_actions(
         .analysis
         .machining_sections
         .iter()
-        .filter(|s| units.contains(&s.unit_id))
+        .filter(|s| s.boundary_units.iter().any(|id| units.contains(id)))
         .collect();
     sections.sort_by(|a, b| a.x_min.total_cmp(&b.x_min));
     if ui
         .add_enabled(
-            units.len() == 2 && sections.len() == 2,
+            sections.len() == 2,
             egui::Button::new("配对为成品段"),
         )
         .clicked()
@@ -1217,6 +1221,14 @@ pub fn execute(
             state.cam_parameters.dismiss();
             state.cam_workspace.ui.sidebar_open = true;
             state.cam_workspace.ui.pane = LeftPane::Arrangement;
+        }
+        Command::EndFace(units) => {
+            if let Some(tube)=&state.analysis.tube_section {
+                match crate::cam_end::Editor::new(units,&state.machining,&state.cam,tube) {
+                    Ok(editor)=>{state.cam_parameters.dismiss();state.cam_parameters.end_editor=Some(editor);}
+                    Err(error)=>crate::push_message(state,error),
+                }
+            }
         }
         Command::GCode => {
             state.cam_parameters.dismiss();

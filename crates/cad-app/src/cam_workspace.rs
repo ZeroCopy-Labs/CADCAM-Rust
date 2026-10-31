@@ -417,11 +417,12 @@ impl Workspace {
         }
         if self.display.section_numbers {
             for (i, section) in analysis.machining_sections.iter().enumerate() {
+                for member in &section.boundary_units {
                 let center = self
                     .centers
-                    .get(&section.unit_id)
+                    .get(member)
                     .copied()
-                    .or_else(|| super::unit_center(source, cam, section.unit_id));
+                    .or_else(|| super::unit_center(source, cam, *member));
                 if let Some(p) = center.and_then(screen) {
                     painter.circle_filled(p, 3.0, egui::Color32::from_rgb(255, 214, 80));
                     let number = i + 1;
@@ -433,7 +434,7 @@ impl Workspace {
                     let order = self
                         .display
                         .unit_numbers
-                        .then(|| orders.get(&section.unit_id))
+                        .then(|| orders.get(member))
                         .flatten();
                     let tag_width = painter
                         .layout_no_wrap(
@@ -458,6 +459,7 @@ impl Workspace {
                         );
                     }
                 }
+            }
             }
         }
     }
