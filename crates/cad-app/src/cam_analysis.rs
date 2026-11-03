@@ -12,6 +12,9 @@ use crate::display::DisplayData;
 pub const SURFACE_TOLERANCE: f64 = 0.25;
 pub const JOIN_TOLERANCE: f64 = 1.0e-3;
 const BOUNDARY_BINS: usize = 512;
+fn default_recognition_close_tolerance() -> f64 {
+    0.01
+}
 const ENTRY_ANGLE_TOLERANCE: f64 = 0.5_f64.to_radians();
 
 /// The 16 circumferential zones of a square/rounded tube.
@@ -503,6 +506,7 @@ pub struct CamAnalysis {
     pub z_overrides: BTreeMap<UnitId, f64>,
     pub logical_faces: BTreeMap<UnitId, crate::cam_end::LogicalFace>,
     pub path_overrides: BTreeMap<UnitId, crate::cam_manual::Choice>,
+    pub recognition_close_tolerance: f64,
 }
 
 /// Formal machining choices only; paths, fitted candidates and trajectories are rebuilt.
@@ -523,6 +527,8 @@ pub struct MachiningSetup {
     pub logical_faces: BTreeMap<UnitId, crate::cam_end::LogicalFace>,
     #[serde(default)]
     pub path_overrides: BTreeMap<UnitId, crate::cam_manual::Choice>,
+    #[serde(default = "default_recognition_close_tolerance")]
+    pub recognition_close_tolerance: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -556,11 +562,35 @@ impl Default for CamAnalysis {
             z_overrides: BTreeMap::new(),
             logical_faces: BTreeMap::new(),
             path_overrides: BTreeMap::new(),
+            recognition_close_tolerance: default_recognition_close_tolerance(),
         }
     }
 }
 
 impl CamAnalysis {
+    pub fn recognition_closed(&self, display: &DisplayData, cam: &CamModel, id: UnitId) -> bool {
+        cam.unit(id).is_some_and(|unit| {
+            unit.closed
+                || ordered_unit_points(display, cam, id).is_some_and(|points| {
+                    recognition_closed_path(unit, &points, self.recognition_close_tolerance)
+                })
+        })
+    }
+
+    pub fn set_recognition_close_tolerance(
+        &mut self,
+        value: f64,
+        display: &DisplayData,
+        cam: &CamModel,
+    ) -> bool {
+        if !value.is_finite() || value < 0.0 || self.recognition_close_tolerance == value {
+            return false;
+        }
+        self.recognition_close_tolerance = value;
+        *self = self.reconcile(cam, cam, display);
+        true
+    }
+
     pub fn z_offset(&self, unit: UnitId, default: f64) -> f64 {
         self.z_overrides.get(&unit).copied().unwrap_or(default)
     }
@@ -587,6 +617,7 @@ impl CamAnalysis {
             z_overrides: self.z_overrides.clone(),
             logical_faces: self.logical_faces.clone(),
             path_overrides: self.path_overrides.clone(),
+            recognition_close_tolerance: self.recognition_close_tolerance,
             orders: self
                 .manual_orders
                 .iter()
@@ -621,6 +652,9 @@ impl CamAnalysis {
         cam: &CamModel,
         reconcile: bool,
     ) -> Result<Self, String> {
+        if !setup.recognition_close_tolerance.is_finite() || setup.recognition_close_tolerance < 0.0 {
+            return Err("项目识别闭合容差必须为有限非负值".into());
+        }
         if setup.z_overrides.values().any(|h| !h.is_finite() || *h < 0.0)
         {
             return Err("项目单元 Z 修正必须为有限非负值".into());
@@ -687,13 +721,14 @@ impl CamAnalysis {
             z_overrides: setup.z_overrides,
             logical_faces: setup.logical_faces,
             path_overrides: setup.path_overrides,
+            recognition_close_tolerance: setup.recognition_close_tolerance,
             ..Default::default()
         };
         if reconcile {
             // Project loading reconciles identities; same-geometry undo restores exact formal choices.
             Ok(analysis.reconcile(cam, cam, display))
         } else {
-            analysis.tube_candidates = detect_tube_candidates(display, cam);
+            analysis.tube_candidates = detect_tube_candidates(display, cam, analysis.recognition_close_tolerance);
             if analysis.tube_section.is_some() {
                 analysis.rebuild_after_tube(display, cam);
             } else {
@@ -712,7 +747,8 @@ impl CamAnalysis {
             _ => false,
         };
         let mut next = Self {
-            tube_candidates: detect_tube_candidates(display, cam),
+            tube_candidates: detect_tube_candidates(display, cam, self.recognition_close_tolerance),
+            recognition_close_tolerance: self.recognition_close_tolerance,
             tube_section: self.tube_section.clone(),
             tube_cleared: self.tube_cleared,
             lazy_rotation: self.lazy_rotation,
@@ -830,13 +866,10 @@ impl CamAnalysis {
             }
         }
         for (key, order) in &mut next.manual_orders {
-            let group = next
-                .groups
-                .iter()
-                .find(|g| (g.left_section, g.right_section) == *key);
+            let groups:Vec<_>=next.groups.iter().filter(|g|(g.left_section,g.right_section)==*key).collect();
             let before = order.len();
             order.retain(|id| {
-                group.is_some_and(|g| g.units.contains(id))
+                groups.iter().any(|g| g.units.contains(id))
                     && !next.machining_sections.iter().any(|s| s.boundary_units.contains(id))
             });
             if order.len() != before {
@@ -1005,7 +1038,7 @@ impl CamAnalysis {
     }
     pub fn build(display: &DisplayData, cam: &CamModel) -> Self {
         let mut analysis = Self::default();
-        analysis.tube_candidates = detect_tube_candidates(display, cam);
+        analysis.tube_candidates = detect_tube_candidates(display, cam, analysis.recognition_close_tolerance);
         analysis.try_auto_tube_section(display, cam);
         if analysis.tube_section.is_none() {
             analysis.rebuild_without_tube_section(display, cam);
@@ -1070,7 +1103,7 @@ impl CamAnalysis {
         self.rebuild_plan(display, cam);
     }
 
-    /// Mark a closed unit as a machining cut manually.
+    /// Mark a closed or recognition-closed unit as a machining cut; keep its real cutting topology.
     pub fn apply_manual_machining_section(
         &mut self,
         unit_id: UnitId,
@@ -1085,12 +1118,7 @@ impl CamAnalysis {
         {
             return false;
         }
-        let Some(unit) = cam.unit(unit_id) else {
-            return false;
-        };
-        if !unit.closed {
-            return false;
-        }
+        if !self.recognition_closed(display,cam,unit_id) {return false;}
         let Some((x_min, x_max)) = unit_x_bounds(display, cam, unit_id) else {
             return false;
         };
@@ -1258,7 +1286,7 @@ impl CamAnalysis {
             self.rebuild_without_tube_section(display, cam);
             return;
         };
-        self.machining_candidates = detect_machining_candidates(display, cam, &section);
+        self.machining_candidates = detect_machining_candidates(display, cam, &section, self.recognition_close_tolerance);
         // High-confidence section candidates are applied automatically. The
         // candidate already passed winding/coverage checks; here we only require
         // a tight surface deviation and no meaningful uncovered gap.
@@ -1287,7 +1315,7 @@ impl CamAnalysis {
             if !enabled || self.machining_sections.iter().any(|s| s.boundary_units.contains(id)) {
                 continue;
             }
-            if cam.unit(*id).is_some_and(|u| u.closed) {
+            if self.recognition_closed(display,cam,*id) {
                 if let Some((x_min, x_max)) = unit_x_bounds(display, cam, *id) {
                     self.machining_sections.push(MachiningSection {
                         unit_id: *id,
@@ -1477,8 +1505,10 @@ impl CamAnalysis {
             .collect();
         for unit in cam.units.iter().filter(|u| !ids.contains(&u.id)) {
             let Some(points) = ordered_unit_points(display, cam, unit.id) else {
-                self.grouping_errors
-                    .push(format!("加工单元 #{:016X} 的路径不连续或存在分支，无法从真实端点完整遍历", unit.id.0));
+                self.grouping_errors.push(format!(
+                    "加工单元 #{:016X} 的路径不连续或存在分支，无法从真实端点完整遍历",
+                    unit.id.0
+                ));
                 loose.push(unit.id);
                 continue;
             };
@@ -1543,21 +1573,28 @@ impl CamAnalysis {
                 loose.push(unit.id);
             }
         }
-        if !loose.is_empty() {
-            let bounds = loose
+        let mut assigned = BTreeSet::new();
+        for id in loose {
+            if !assigned.insert(id) {
+                continue;
+            }
+            // An unpaired logical end remains one block; other ungrouped units are independent.
+            let units = self
+                .section_for_unit(id)
+                .map(|face| face.boundary_units.clone())
+                .unwrap_or_else(|| vec![id]);
+            assigned.extend(&units);
+            let bounds: Vec<_> = units
                 .iter()
                 .filter_map(|id| unit_x_bounds(display, cam, *id))
-                .collect::<Vec<_>>();
+                .collect();
             self.groups.push(MachiningGroup {
                 id: self.groups.len() as u32,
-                x_start: bounds.iter().map(|(x, _)| *x).fold(f64::INFINITY, f64::min),
-                x_end: bounds
-                    .iter()
-                    .map(|(_, x)| *x)
-                    .fold(f64::NEG_INFINITY, f64::max),
+                x_start: bounds.iter().map(|b| b.0).fold(f64::INFINITY, f64::min),
+                x_end: bounds.iter().map(|b| b.1).fold(f64::NEG_INFINITY, f64::max),
                 left_section: None,
                 right_section: None,
-                units: loose,
+                units,
                 zone_groups: Vec::new(),
             });
         }
@@ -1588,12 +1625,9 @@ impl CamAnalysis {
         }
         self.plan.groups.clear();
         let mut next_order = 1u32;
-        for group in self
-            .groups
-            .iter()
-            .filter(|g| g.left_section.is_none())
-            .chain(self.groups.iter().filter(|g| g.left_section.is_some()))
-        {
+        let mut groups: Vec<_> = self.groups.iter().collect();
+        groups.sort_by(|a, b| a.x_start.total_cmp(&b.x_start).then_with(|| a.id.cmp(&b.id)));
+        for group in groups {
             let mut planned = Vec::new();
             if self.lazy_rotation {
                 for zone in ordered_zones(self.rotation_direction) {
@@ -1988,13 +2022,33 @@ pub fn check_boundary_pair(left: &[[f64; 3]], right: &[[f64; 3]]) -> Result<(), 
     Ok(())
 }
 
-pub fn detect_tube_candidates(display: &DisplayData, cam: &CamModel) -> Vec<TubeCandidate> {
-    // The tube section is inferred from the YZ envelope of all closed
-    // machining units. Open helpers do not define the tube section.
+fn recognition_closed_path(
+    unit: &crate::cam::MachiningUnit,
+    points: &[[f64; 3]],
+    tolerance: f64,
+) -> bool {
+    unit.closed
+        || tolerance > 0.0
+            && points
+                .first()
+                .zip(points.last())
+                .is_some_and(|(a, b)| distance3(*a, *b) <= tolerance + 1e-9)
+}
+
+pub fn detect_tube_candidates(
+    display: &DisplayData,
+    cam: &CamModel,
+    close_tolerance: f64,
+) -> Vec<TubeCandidate> {
+    // Recognition may close a small end gap; the machining unit and its cutting path remain open.
     let closed_units: std::collections::BTreeSet<UnitId> = cam
         .units
         .iter()
-        .filter(|unit| unit.closed)
+        .filter(|unit| {
+            unit.closed
+                || ordered_unit_points(display, cam, unit.id)
+                    .is_some_and(|points| recognition_closed_path(unit, &points, close_tolerance))
+        })
         .map(|unit| unit.id)
         .collect();
     let mut points = Vec::new();
@@ -2090,19 +2144,20 @@ pub fn detect_machining_candidates(
     display: &DisplayData,
     cam: &CamModel,
     section: &TubeSection,
+    close_tolerance: f64,
 ) -> Vec<MachiningSectionCandidate> {
     let boundary = section.boundary();
     let mut candidates = Vec::new();
     for unit in &cam.units {
-        if !unit.closed {
-            continue;
-        }
-        let Some(points) = ordered_unit_points(display, cam, unit.id) else {
+        let Some(mut points) = ordered_unit_points(display, cam, unit.id) else {
             continue;
         };
-        if points.len() < 3 {
+        if points.len() < 3 || !recognition_closed_path(unit, &points, close_tolerance) {
             continue;
         }
+        if !unit.closed {
+            points.push(points[0]);
+        } // Recognition-only closing segment, never a cutting move.
         let mut x_min = f64::INFINITY;
         let mut x_max = f64::NEG_INFINITY;
         let mut previous_perimeter: Option<f64> = None;

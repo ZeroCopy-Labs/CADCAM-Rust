@@ -505,6 +505,13 @@ fn plan_groups(
             .groups
             .iter()
             .any(|g| g.id == group.group_id && g.left_section.is_some());
+        if !is_part && group.units.len() == 1 {
+            ui.horizontal(|ui| {
+                ui.weak(if group.units[0].machining_cut { "修边/未配对" } else { "组外" });
+                row(ui, state, selection, &group.units[0], commands, revealed);
+            });
+            continue;
+        }
         let title = format!(
             "{} {} · {} 单元",
             if is_part {
@@ -941,7 +948,7 @@ pub fn context_actions(
     let closed = !units.is_empty()
         && units
             .iter()
-            .all(|id| state.cam.unit(*id).is_some_and(|u| u.closed));
+            .all(|id| state.analysis.recognition_closed(&state.machining,&state.cam,*id));
     ui.horizontal_wrapped(|ui| {
         if ui.add_enabled(!units.is_empty() && state.analysis.tube_section.is_some(),egui::Button::new("作为同一个端面…")).clicked() {
             command = Some(Command::EndFace(units.clone()));

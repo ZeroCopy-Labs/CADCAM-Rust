@@ -6,6 +6,18 @@ use crate::{cam_analysis, CamAnalysisUiAction, ViewerState};
 pub fn section(ui: &mut egui::Ui, state: &mut ViewerState) -> Option<CamAnalysisUiAction> {
     let mut action = CamAnalysisUiAction::default();
     ui.strong("方管截面");
+    let mut tolerance = state.analysis.recognition_close_tolerance;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("识别闭合容差");
+        if ui.add(egui::DragValue::new(&mut tolerance).speed(0.001).max_decimals(4)
+            .range(0.0..=f64::INFINITY).suffix(" mm").update_while_editing(false))
+            .on_hover_text("按两端点的三维距离判断，默认 0.01 mm；0 关闭近闭合识别。仅影响截面/端面判定，保留原缺口和端点落刀。设置随项目保存，可撤销。")
+            .changed()
+        {
+            action.recognition_close_tolerance = Some(tolerance);
+        }
+    });
+
     if let Some(current) = &state.analysis.tube_section {
         ui.label(format!(
             "当前 {:.3} × {:.3} · R {:.3}",
@@ -83,7 +95,7 @@ pub fn section(ui: &mut egui::Ui, state: &mut ViewerState) -> Option<CamAnalysis
     {
         action.manual_tube = Some(state.manual_tube.clone());
     }
-    if action.clear_tube || action.apply_tube.is_some() || action.manual_tube.is_some() {
+    if action.clear_tube || action.apply_tube.is_some() || action.manual_tube.is_some() || action.recognition_close_tolerance.is_some() {
         Some(action)
     } else {
         None
@@ -103,7 +115,7 @@ pub fn arrangements(ui: &mut egui::Ui, state: &mut ViewerState) -> Option<CamAna
     for issue in &analysis.grouping_errors {
         ui.colored_label(egui::Color32::LIGHT_RED, issue);
     }
-    ui.small("左端面 → 区位加工 → 右端面");
+    ui.small("按 X 从左到右；成品段内：左端面 → 区位加工 → 右端面");
     egui::CollapsingHeader::new("端面与成品段配对").id_salt("cam_part_boundaries").show(ui, |ui| {
         if analysis.tube_section.is_none() { ui.weak("未指定方管截面，当前使用普通单元排序。" ); }
         for (index, candidate) in analysis.machining_candidates.iter().enumerate() {

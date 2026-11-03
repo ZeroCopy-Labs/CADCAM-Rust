@@ -2088,6 +2088,7 @@ struct CamAnalysisUiAction {
     apply_tube: Option<usize>,
     manual_tube: Option<cam_analysis::TubeSection>,
     clear_tube: bool,
+    recognition_close_tolerance: Option<f64>,
     apply_machining: Option<usize>,
     move_unit: Option<(u32, usize, isize)>,
     set_lazy_rotation: Option<bool>,
@@ -2103,7 +2104,9 @@ fn apply_cam_analysis(state: &mut ViewerState, cam_action: CamAnalysisUiAction) 
         return;
     }
     let before = cam_parameters::snapshot(state);
-    let label = if cam_action.batch_sections.is_some() {
+    let label = if cam_action.recognition_close_tolerance.is_some() {
+        "修改截面/端面识别闭合容差"
+    } else if cam_action.batch_sections.is_some() {
         "批量指定/取消加工断面"
     } else if cam_action.batch_trims.is_some() || cam_action.trim_section.is_some() {
         "修改断面修边角色"
@@ -2136,6 +2139,9 @@ fn apply_cam_analysis(state: &mut ViewerState, cam_action: CamAnalysisUiAction) 
             analysis,
             ..
         } = &mut *state;
+        if let Some(value)=cam_action.recognition_close_tolerance {
+            cam_input_changed |= analysis.set_recognition_close_tolerance(value,display,cam);
+        }
         if let Some((units, enabled)) = cam_action.batch_sections {
             let mut candidate = analysis.clone();
             let mut valid = true;
@@ -2255,8 +2261,9 @@ fn cam_unit_info_ui(
             ui.label("单元 ID");
             ui.label(format!("{:016X}", unit.id.0));
             ui.end_row();
-            ui.label("类型");
-            ui.label(if unit.closed { "闭合" } else { "开放" });
+            ui.label("实际路径");
+            ui.label(if unit.closed { "闭合" } else { "开放" })
+                .on_hover_text("真实切割路径的闭合状态。近闭合容差只影响截面/端面识别，开放路径仍从端点落刀并保留缺口。");
             ui.end_row();
             ui.label("成员数");
             ui.label(unit.members.len().to_string());
