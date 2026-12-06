@@ -115,7 +115,14 @@ pub fn arrangements(ui: &mut egui::Ui, state: &mut ViewerState) -> Option<CamAna
     for issue in &analysis.grouping_errors {
         ui.colored_label(egui::Color32::LIGHT_RED, issue);
     }
-    ui.small("按 X 从左到右；成品段内：左端面 → 区位加工 → 右端面");
+    if analysis.execution_order.is_empty() {
+        ui.small("自动顺序沿 X 从左到右；成品段内先左端面，最后右端面。");
+    } else {
+        ui.small("按人工顺序逐单元加工，可在“取消人工设置”中恢复自动顺序。");
+        if state.gcode_profile.fly.enabled || state.gcode_profile.fly.rectangular_enabled {
+            ui.small("人工顺序生效期间暂停飞扫。");
+        }
+    }
     egui::CollapsingHeader::new("端面与成品段配对").id_salt("cam_part_boundaries").show(ui, |ui| {
         if analysis.tube_section.is_none() { ui.weak("未指定方管截面，当前使用普通单元排序。" ); }
         for (index, candidate) in analysis.machining_candidates.iter().enumerate() {

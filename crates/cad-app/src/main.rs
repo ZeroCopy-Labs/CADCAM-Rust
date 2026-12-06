@@ -58,6 +58,7 @@ mod cam_setup;
 mod cam_end;
 mod cam_manual;
 mod cam_surface;
+mod cam_support;
 mod cam_timeline;
 mod cam_toolhead;
 mod cam_ui;
@@ -237,7 +238,7 @@ struct SelectionState {
     cam_selected: BTreeSet<cam::UnitId>,
     drag_start: Option<Vec2>,
     drag_current: Option<Vec2>,
-    reorder_clicks: Option<ReorderClicks>,
+    reorder_clicks: Vec<cam::UnitId>,
     load_version: u64,
     filter: cad_selection::SelectionFilter,
     hover_hits: Vec<u32>,
@@ -284,14 +285,6 @@ impl SelectionState {
             self.hover_index = (self.hover_index + if reverse { n - 1 } else { 1 }) % n;
         }
     }
-}
-
-#[derive(Clone, Debug)]
-struct ReorderClicks {
-    group_id: u32,
-    start: usize,
-    length: usize,
-    clicked: Vec<cam::UnitId>,
 }
 
 /// CAD space is the authoritative drawing; CAM space is the derived unit view.
@@ -537,7 +530,7 @@ fn submit_command(
         }
         selection.drag_start = None;
         selection.drag_current = None;
-        selection.reorder_clicks = None;
+        selection.reorder_clicks.clear();
         push_message(
             state,
             if continuous_edit {
@@ -1326,7 +1319,7 @@ fn selection_input(
         selection.cam_selected.clear();
         selection.drag_start = None;
         selection.drag_current = None;
-        selection.reorder_clicks = None;
+        selection.reorder_clicks.clear();
         selection.load_version = state.load_version;
         selection.hover_hits.clear();
         selection.hover_cursor = None;
@@ -1348,9 +1341,13 @@ fn selection_input(
         selection.hover_index = 0;
         selection.drag_start = None;
         selection.drag_current = None;
-        selection.reorder_clicks = None;
+        selection.reorder_clicks.clear();
         state.cam_workspace.manual_drag = None;
         return Ok(());
+    }
+    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+    if !ctrl || space.mode != SpaceMode::Cam || keys.just_pressed(KeyCode::Escape) {
+        selection.reorder_clicks.clear();
     }
     let Some(cursor) = window.cursor_position() else {
         state.cam_workspace.manual_drag = None;
@@ -1392,7 +1389,9 @@ fn selection_input(
         // panel, even if the first press frame already reached this system.
         selection.drag_start = None;
         selection.drag_current = None;
-        selection.reorder_clicks = None;
+        if mouse.just_pressed(MouseButton::Left) {
+            selection.reorder_clicks.clear();
+        }
         return Ok(());
     }
     if space.mode == SpaceMode::Cad && !state.cad_command.is_active() {
@@ -1595,37 +1594,29 @@ fn selection_input(
             selection.hover_index %= selection.hover_hits.len();
         }
     }
-    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-    if !ctrl {
-        selection.reorder_clicks = None;
-    }
-
     if mouse.just_pressed(MouseButton::Left) {
-        if space.mode == SpaceMode::Cam && ctrl {
-            if let Some(unit_id) = selection.hovered().and_then(|entity_id| state.cam.unit_for_entity(entity_id))
-            {
-                let mut reorder = selection.reorder_clicks.take();
-                if reorder.is_none() && selection.cam_selected.contains(&unit_id) {
-                    if let Some((group_id, start, length)) =
-                        consecutive_plan_block(&state.analysis, &selection.cam_selected)
-                    {
-                        reorder = Some(ReorderClicks {
-                            group_id,
-                            start,
-                            length,
-                            clicked: Vec::new(),
-                        });
-                    }
-                }
-                if let Some(mut active) = reorder {
-                    if apply_reorder_click(&mut state, &mut active, unit_id) {
-                        selection.reorder_clicks = Some(active);
-                        selection.drag_start = None;
-                        selection.drag_current = None;
-                        return Ok(());
-                    }
-                }
+        if space.mode == SpaceMode::Cam && ctrl && selection.cam_selected.len() > 1 {
+            let hit = selection.hovered().and_then(|id| state.cam.unit_for_entity(id));
+            if let Some(unit) = hit.filter(|id| {
+                selection.cam_selected.contains(id) && !selection.reorder_clicks.contains(id)
+            }) {
+                selection.reorder_clicks.push(unit);
+                cam_parameters::maintain(&mut state);
+                apply_cam_analysis(
+                    &mut state,
+                    CamAnalysisUiAction {
+                        order_edit: Some(cam_analysis::OrderEdit::Prioritize {
+                            units: selection.cam_selected.clone(),
+                            clicked: selection.reorder_clicks.clone(),
+                        }),
+                        ..Default::default()
+                    },
+                );
             }
+            state.cam_workspace.last_manual_click = None;
+            selection.drag_start = None;
+            selection.drag_current = None;
+            return Ok(());
         }
         selection.drag_start = Some(cursor);
         selection.drag_current = Some(cursor);
@@ -1907,101 +1898,6 @@ fn box_select_units(
     state.cam_workspace.picking.box_units(&state.cam, start, end)
 }
 
-fn consecutive_plan_block(
-    analysis: &cam_analysis::CamAnalysis,
-    selected: &BTreeSet<cam::UnitId>,
-) -> Option<(u32, usize, usize)> {
-    if selected.is_empty() {
-        return None;
-    }
-    let mut group_id = None;
-    let mut entries = Vec::new();
-    for group in &analysis.plan.groups {
-        for (index, unit) in group.units.iter().enumerate() {
-            if !selected.contains(&unit.unit_id) {
-                continue;
-            }
-            if unit.machining_cut {
-                return None;
-            }
-            if let Some(existing) = group_id {
-                if existing != group.group_id {
-                    return None;
-                }
-            } else {
-                group_id = Some(group.group_id);
-            }
-            entries.push((index, unit.order));
-        }
-    }
-    if entries.len() != selected.len() {
-        return None;
-    }
-    entries.sort_by_key(|(_, order)| *order);
-    if entries.windows(2).any(|pair| pair[1].1 != pair[0].1 + 1) {
-        return None;
-    }
-    let start = entries.iter().map(|(index, _)| *index).min()?;
-    let end = entries.iter().map(|(index, _)| *index).max()?;
-    if end + 1 - start != entries.len() {
-        return None;
-    }
-    Some((group_id?, start, entries.len()))
-}
-
-fn plan_unit_location(
-    analysis: &cam_analysis::CamAnalysis,
-    unit_id: cam::UnitId,
-) -> Option<(u32, usize)> {
-    for group in &analysis.plan.groups {
-        for (index, unit) in group.units.iter().enumerate() {
-            if unit.unit_id == unit_id {
-                return Some((group.group_id, index));
-            }
-        }
-    }
-    None
-}
-
-fn apply_reorder_click(
-    state: &mut ViewerState,
-    reorder: &mut ReorderClicks,
-    unit_id: cam::UnitId,
-) -> bool {
-    if reorder.clicked.contains(&unit_id) {
-        return true;
-    }
-    let Some((group_id, current)) = plan_unit_location(&state.analysis, unit_id) else {
-        return false;
-    };
-    if group_id != reorder.group_id
-        || current < reorder.start
-        || current >= reorder.start + reorder.length
-    {
-        return false;
-    }
-    cam_parameters::maintain(state);
-    let before = cam_parameters::snapshot(state);
-    let target = reorder.start + reorder.clicked.len();
-    if target >= reorder.start + reorder.length {
-        return false;
-    }
-    if current != target {
-        let ViewerState {
-            machining: display,
-            cam,
-            analysis,
-            ..
-        } = &mut *state;
-        if !analysis.move_plan_unit_to(display, cam, group_id, current, target) {
-            return false;
-        }
-    }
-    reorder.clicked.push(unit_id);
-    cam_parameters::commit(state, before, "Ctrl 点击重排加工单元");
-    true
-}
-
 fn distance_to_segment(point: Vec2, start: Vec2, end: Vec2) -> f32 {
     let segment = end - start;
     let length_squared = segment.length_squared();
@@ -2090,7 +1986,7 @@ struct CamAnalysisUiAction {
     clear_tube: bool,
     recognition_close_tolerance: Option<f64>,
     apply_machining: Option<usize>,
-    move_unit: Option<(u32, usize, isize)>,
+    order_edit: Option<cam_analysis::OrderEdit>,
     set_lazy_rotation: Option<bool>,
     set_rotation_direction: Option<cam_analysis::RotationDirection>,
     batch_sections: Option<(BTreeSet<cam::UnitId>, bool)>,
@@ -2104,6 +2000,10 @@ fn apply_cam_analysis(state: &mut ViewerState, cam_action: CamAnalysisUiAction) 
         return;
     }
     let before = cam_parameters::snapshot(state);
+    let live_order = matches!(
+        &cam_action.order_edit,
+        Some(cam_analysis::OrderEdit::Prioritize { .. })
+    );
     let label = if cam_action.recognition_close_tolerance.is_some() {
         "修改截面/端面识别闭合容差"
     } else if cam_action.batch_sections.is_some() {
@@ -2112,8 +2012,11 @@ fn apply_cam_analysis(state: &mut ViewerState, cam_action: CamAnalysisUiAction) 
         "修改断面修边角色"
     } else if cam_action.pair_sections.is_some() || cam_action.reset_pairs {
         "修改成品段配对"
-    } else if cam_action.move_unit.is_some() {
-        "调整加工顺序"
+    } else if let Some(edit) = &cam_action.order_edit {
+        match edit {
+            cam_analysis::OrderEdit::Move { .. } => "调整加工顺序",
+            cam_analysis::OrderEdit::Prioritize { .. } => "Ctrl 点击重排加工单元",
+        }
     } else if cam_action.fly.is_some() {
         "切换飞扫工艺"
     } else if cam_action.acknowledge_pending {
@@ -2202,8 +2105,8 @@ fn apply_cam_analysis(state: &mut ViewerState, cam_action: CamAnalysisUiAction) 
             analysis.apply_machining_candidate(index, display, cam);
             cam_input_changed = true;
         }
-        if let Some((group_id, index, delta)) = cam_action.move_unit {
-            if analysis.move_plan_unit(display, cam, group_id, index, delta) {
+        if let Some(edit) = cam_action.order_edit {
+            if analysis.edit_execution_order(edit, display, cam) {
                 cam_input_changed = true;
             }
         }
@@ -2225,8 +2128,8 @@ fn apply_cam_analysis(state: &mut ViewerState, cam_action: CamAnalysisUiAction) 
     if let Some(error) = pairing_error {
         push_message(state, format!("CAM 操作未完成：{error}"));
     }
-    if cam_input_changed {
-        cam_parameters::commit(state, before, label);
+    if cam_input_changed && cam_parameters::commit(state, before, label) && live_order {
+        state.cam_workspace.keep_units_during_reorder(state.load_version, state.derived.inputs);
     }
 }
 
@@ -5020,6 +4923,29 @@ fn gcode_planning_tab(ui: &mut egui::Ui, profile: &mut gcode::GCodeProfile) {
                 .on_hover_text("从未加 Z 修正的基础姿态求内壁作用位置，独立修正 X");
             ui.end_row();
         });
+    ui.separator();
+    ui.checkbox(&mut profile.support.enabled, "托架跟随 A 轴")
+        .on_hover_text("整段生成刀路随 A 角计算圆角方管外轮廓，轴值以管轴为基准，单位 mm");
+    ui.add_enabled_ui(profile.support.enabled, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (label, id, axis) in [
+                ("侧向半开口", "support_side_axis", &mut profile.support.side_axis),
+                ("底部相对高度", "support_bottom_axis", &mut profile.support.bottom_axis),
+            ] {
+                ui.label(label);
+                egui::ComboBox::from_id_salt(id)
+                    .selected_text(axis.to_string())
+                    .show_ui(ui, |ui| {
+                        for letter in cam_support::AXIS_WORDS {
+                            ui.selectable_value(axis, letter, letter.to_string());
+                        }
+                    });
+            }
+        });
+        if let Some(error) = profile.support.validation_error() {
+            ui.colored_label(egui::Color32::LIGHT_RED, error);
+        }
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -5732,7 +5658,7 @@ fn apply_cad_action(
         .retain(|id| state.cam.unit(*id).is_some());
     selection.drag_start = None;
     selection.drag_current = None;
-    selection.reorder_clicks = None;
+    selection.reorder_clicks.clear();
     selection.hover_hits.clear();
     selection.hover_cursor = None;
     selection.hover_index = 0;

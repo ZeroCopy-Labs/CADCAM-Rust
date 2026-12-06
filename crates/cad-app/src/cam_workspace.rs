@@ -121,6 +121,7 @@ pub struct Workspace {
     pub scene_bounds: Option<([f64; 3], [f64; 3])>,
     // The first member ID represents a whole corrected unit in the existing pick cache.
     geometry_key: Option<(u64, Inputs, bool)>,
+    reorder_outline: Option<(u64, Inputs)>,
     pick_key: Option<(u64, Inputs, bool, bool, bool, bool)>,
     pick_revision: u64,
     pick_data: DisplayData,
@@ -136,7 +137,13 @@ pub fn prepare(state: &mut ViewerState) {
         .prepare(state.trajectory.as_ref(), state.program.as_deref(), version);
     let key = (state.load_version, state.derived.inputs, valid);
     let workspace = &mut state.cam_workspace;
-    if workspace.geometry_key != Some(key) {
+    let keep_outline = state.derived.sources_current()
+        && state.trajectory.is_none()
+        && workspace.reorder_outline == Some((key.0, key.1));
+    if !keep_outline {
+        workspace.reorder_outline = None;
+    }
+    if !keep_outline && workspace.geometry_key != Some(key) {
         workspace.geometry_key = Some(key);
         workspace.corrected.paths.clear();
         workspace.centers.clear();
@@ -267,8 +274,16 @@ pub fn update_picking(state: &mut ViewerState, camera: &Camera, transform: &Glob
 }
 
 impl Workspace {
+    pub fn keep_units_during_reorder(&mut self, load: u64, inputs: Inputs) {
+        // Retain only the last visible outlines during a plan-only rebuild. Their IDs are stable.
+        self.reorder_outline = Some((load, inputs));
+    }
+
     pub fn arrow_hit(&self, frame:crate::cad_view::ViewFrame, camera:&Camera, transform:&GlobalTransform,
         cursor:Vec2, canvas:egui::Rect, cam:&crate::cam::CamModel) -> Option<UnitId> {
+        if self.reorder_outline.is_some() {
+            return None;
+        }
         if !self.display.arrows { return None; }
         self.corrected.paths.iter().filter_map(|path| {
             let (start,tip)=arrow_points(path,frame,camera,transform,canvas)?;
@@ -363,7 +378,7 @@ impl Workspace {
                 .map(|p| egui::pos2(p.x, p.y))
                 .filter(|p| canvas.contains(*p))
         };
-        if self.display.arrows {
+        if self.display.arrows && self.reorder_outline.is_none() {
             for path in &self.corrected.paths {
                 if let Some((start,tip)) = arrow_points(path,frame,camera,transform,canvas) {
                     let red = egui::Color32::from_rgb(255,64,64);

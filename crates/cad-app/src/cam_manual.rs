@@ -149,7 +149,11 @@ impl Reset {
                 .retain(|_, c| c.direction.is_some() || c.start.is_some());
         }
         if matches!(self, Self::Order | Self::All) {
-            // Ordering is a group-level choice; reset complete groups containing targets.
+            setup.execution_order.retain(|id| !selected(id));
+            if setup.execution_order.len() < 2 {
+                setup.execution_order.clear();
+            }
+            // Legacy group orders reset as a whole.
             setup.orders.retain(|order| {
                 !targets.is_none_or(|ids| order.units.iter().any(|id| ids.contains(id)))
             });
@@ -216,7 +220,7 @@ pub fn menu(
         },
         |ui| {
             ui.weak(if targets.is_some() {
-                "作用于所选；顺序按所在组恢复"
+                "作用于所选；排序恢复所选单元的自动位置"
             } else {
                 "作用于全部加工单元"
             });

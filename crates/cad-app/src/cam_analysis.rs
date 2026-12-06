@@ -453,7 +453,7 @@ pub enum UnitDirection {
     Reverse,
 }
 
-/// Ordered units for one cut-delimited machining group.
+/// Consecutive operations from one source group in the execution plan.
 #[derive(Clone, Debug)]
 pub struct PlanGroup {
     pub group_id: u32,
@@ -466,6 +466,24 @@ pub struct PlanGroup {
 #[derive(Clone, Debug, Default)]
 pub struct CamPlan {
     pub groups: Vec<PlanGroup>,
+}
+
+impl CamPlan {
+    pub fn units(&self) -> impl Iterator<Item = &PlanUnit> {
+        self.groups.iter().flat_map(|group| &group.units)
+    }
+}
+
+pub enum OrderEdit {
+    Move {
+        units: BTreeSet<UnitId>,
+        target: UnitId,
+        after: bool,
+    },
+    Prioritize {
+        units: BTreeSet<UnitId>,
+        clicked: Vec<UnitId>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -502,6 +520,7 @@ pub struct CamAnalysis {
     /// Explicit choices, separate from automatically detected sections/entries.
     pub section_overrides: BTreeMap<UnitId, bool>,
     pub manual_orders: BTreeMap<(Option<UnitId>, Option<UnitId>), Vec<UnitId>>,
+    pub execution_order: Vec<UnitId>,
     pub pending_arrangements: Vec<String>,
     pub z_overrides: BTreeMap<UnitId, f64>,
     pub logical_faces: BTreeMap<UnitId, crate::cam_end::LogicalFace>,
@@ -520,6 +539,8 @@ pub struct MachiningSetup {
     pub pairs: Vec<(UnitId, UnitId)>,
     pub trims: BTreeSet<UnitId>,
     pub orders: Vec<ManualOrder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub execution_order: Vec<UnitId>,
     pub pending: Vec<String>,
     #[serde(default)]
     pub z_overrides: BTreeMap<UnitId, f64>,
@@ -558,6 +579,7 @@ impl Default for CamAnalysis {
             grouping_errors: Vec::new(),
             section_overrides: BTreeMap::new(),
             manual_orders: BTreeMap::new(),
+            execution_order: Vec::new(),
             pending_arrangements: Vec::new(),
             z_overrides: BTreeMap::new(),
             logical_faces: BTreeMap::new(),
@@ -618,6 +640,7 @@ impl CamAnalysis {
             logical_faces: self.logical_faces.clone(),
             path_overrides: self.path_overrides.clone(),
             recognition_close_tolerance: self.recognition_close_tolerance,
+            execution_order: self.execution_order.clone(),
             orders: self
                 .manual_orders
                 .iter()
@@ -693,6 +716,7 @@ impl CamAnalysis {
             .chain(setup.pairs.iter().flat_map(|(l, r)| [*l, *r]))
             .chain(setup.trims.iter().copied())
             .chain(setup.path_overrides.keys().copied())
+            .chain(setup.execution_order.iter().copied())
             .chain(setup.logical_faces.values().flat_map(|f| f.members.iter().copied()))
             .chain(
                 setup
@@ -717,6 +741,7 @@ impl CamAnalysis {
                 .into_iter()
                 .map(|o| ((o.left, o.right), o.units))
                 .collect(),
+            execution_order: setup.execution_order,
             pending_arrangements: setup.pending,
             z_overrides: setup.z_overrides,
             logical_faces: setup.logical_faces,
@@ -838,6 +863,19 @@ impl CamAnalysis {
             }
             next.manual_orders.insert(*key, retained);
         }
+        for id in &self.execution_order {
+            if valid(*id) {
+                next.execution_order.push(*id);
+            } else {
+                next.pending_arrangements.push(format!(
+                    "人工执行顺序中的单元 #{:08X} 已拆分、连接或删除，保留其他有效单元的相对顺序",
+                    id.0
+                ));
+            }
+        }
+        if next.execution_order.len() < 2 {
+            next.execution_order.clear();
+        }
         match self.tube_section.as_ref().map(|s| s.source) {
             Some(SectionSource::Manual) => next.rebuild_after_tube(display, cam),
             None if self.tube_cleared => next.rebuild_without_tube_section(display, cam),
@@ -882,23 +920,11 @@ impl CamAnalysis {
         next
     }
 
-    fn remember_order(&mut self, group_id: u32) {
-        if let (Some(group), Some(plan)) = (
-            self.groups.iter().find(|g| g.id == group_id),
-            self.plan.groups.iter().find(|g| g.group_id == group_id),
-        ) {
-            self.manual_orders.insert(
-                (group.left_section, group.right_section),
-                plan.units
-                    .iter()
-                    .filter(|u| !u.machining_cut)
-                    .map(|u| u.unit_id)
-                    .collect(),
-            );
-        }
-    }
-
     fn apply_manual_orders(&mut self) {
+        if self.execution_order.len() >= 2 {
+            self.apply_execution_order();
+            return;
+        }
         for plan in &mut self.plan.groups {
             let Some(group) = self.groups.iter().find(|g| g.id == plan.group_id) else {
                 continue;
@@ -922,6 +948,51 @@ impl CamAnalysis {
             units.sort_by_key(|u| ranks[&u.unit_id]);
             for (slot, unit) in slots.into_iter().zip(units) {
                 plan.units[slot] = unit;
+            }
+        }
+    }
+
+    fn apply_execution_order(&mut self) {
+        let ranks: BTreeMap<_, _> = self
+            .execution_order
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (*id, index))
+            .collect();
+        let mut plan: Vec<_> = std::mem::take(&mut self.plan.groups)
+            .into_iter()
+            .flat_map(|group| {
+                let origin = (group.group_id, group.x_start, group.x_end);
+                group.units.into_iter().map(move |unit| (origin, unit))
+            })
+            .collect();
+        // Units without a saved rank keep the slot assigned by the automatic plan.
+        let slots: Vec<_> = plan
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_, unit))| ranks.contains_key(&unit.unit_id).then_some(index))
+            .collect();
+        let mut ranked: Vec<_> = slots.iter().map(|&index| plan[index].clone()).collect();
+        ranked.sort_by_key(|(_, unit)| ranks[&unit.unit_id]);
+        for (slot, item) in slots.into_iter().zip(ranked) {
+            plan[slot] = item;
+        }
+        // A source group can appear in multiple runs after interleaving.
+        for ((group_id, x_start, x_end), unit) in plan {
+            if let Some(last) = self
+                .plan
+                .groups
+                .last_mut()
+                .filter(|last| last.group_id == group_id)
+            {
+                last.units.push(unit);
+            } else {
+                self.plan.groups.push(PlanGroup {
+                    group_id,
+                    x_start,
+                    x_end,
+                    units: vec![unit],
+                });
             }
         }
     }
@@ -1764,73 +1835,65 @@ impl CamAnalysis {
         true
     }
 
-    /// Move one non-section plan unit inside its group and refresh direction/start.
-    pub fn move_plan_unit(
+    pub fn edit_execution_order(
         &mut self,
+        edit: OrderEdit,
         display: &DisplayData,
         cam: &CamModel,
-        group_id: u32,
-        index: usize,
-        delta: isize,
     ) -> bool {
-        let Some(group) = self
-            .plan
-            .groups
-            .iter_mut()
-            .find(|group| group.group_id == group_id)
-        else {
-            return false;
-        };
-        let target = index as isize + delta;
-        if index >= group.units.len() || target < 0 || target >= group.units.len() as isize {
+        let current: Vec<_> = self.plan.units().map(|unit| unit.unit_id).collect();
+        let mut order = current.clone();
+        match edit {
+            OrderEdit::Move {
+                units,
+                target,
+                after,
+            } => {
+                if units.contains(&target) {
+                    return false;
+                }
+                let moved: Vec<_> = order
+                    .iter()
+                    .copied()
+                    .filter(|id| units.contains(id))
+                    .collect();
+                order.retain(|id| !units.contains(id));
+                let Some(index) = order.iter().position(|&id| id == target) else {
+                    return false;
+                };
+                let insert = index + usize::from(after);
+                order.splice(insert..insert, moved);
+            }
+            OrderEdit::Prioritize { units, clicked } => {
+                let selected: BTreeSet<_> = current
+                    .iter()
+                    .copied()
+                    .filter(|id| units.contains(id))
+                    .collect();
+                let mut clicked_set = BTreeSet::new();
+                let clicked: Vec<_> = clicked
+                    .into_iter()
+                    .filter(|id| selected.contains(id) && clicked_set.insert(*id))
+                    .collect();
+                let remaining = current
+                    .iter()
+                    .copied()
+                    .filter(|id| selected.contains(id) && !clicked_set.contains(id));
+                for (slot, id) in order
+                    .iter_mut()
+                    .filter(|id| selected.contains(id))
+                    .zip(clicked.into_iter().chain(remaining))
+                {
+                    *slot = id;
+                }
+            }
+        }
+        if order == current {
             return false;
         }
-        let target = target as usize;
-        if group.units[index].machining_cut || group.units[target].machining_cut {
-            return false;
-        }
-        group.units.swap(index, target);
-        self.remember_order(group_id);
-        self.refresh_plan_entries(display, cam);
-        true
-    }
-
-    /// Move one non-section plan unit to a new index inside its group.
-    pub fn move_plan_unit_to(
-        &mut self,
-        display: &DisplayData,
-        cam: &CamModel,
-        group_id: u32,
-        from: usize,
-        to: usize,
-    ) -> bool {
-        let left_section = self
-            .groups
-            .iter()
-            .find(|g| g.id == group_id)
-            .and_then(|g| g.left_section);
-        let left_members = left_section.and_then(|id| self.section_for_unit(id)).map(|s|s.boundary_units.len()).unwrap_or(0);
-        let Some(group) = self.plan.groups.iter_mut().find(|group| group.group_id == group_id) else { return false; };
-        if from >= group.units.len()
-            || to > group.units.len()
-            || from == to
-            || group.units[from].machining_cut
-        {
-            return false;
-        }
-        let unit = group.units.remove(from);
-        let first = left_members;
-        let last = group
-            .units
-            .iter()
-            .enumerate()
-            .skip(first)
-            .find(|(_, u)| u.machining_cut)
-            .map(|(i, _)| i)
-            .unwrap_or(group.units.len());
-        let insert = to.clamp(first, last);
-        group.units.insert(insert, unit);
-        self.remember_order(group_id);
+        self.execution_order = order;
+        self.manual_orders.clear();
+        self.apply_execution_order();
         self.refresh_plan_entries(display, cam);
         true
     }

@@ -302,6 +302,10 @@ fn trajectory(
             .clone()
             .or_else(|| profile.validation_error().map(str::to_string))
             .or_else(|| {
+                (profile.support.enabled && analysis.tube_section.is_none())
+                    .then(|| "托架联动需要有效的方管截面".into())
+            })
+            .or_else(|| {
                 (!analysis.pending_arrangements.is_empty())
                     .then(|| "加工安排有失效项，请先在 CAM 核对".into())
             });
@@ -311,19 +315,35 @@ fn trajectory(
                 ..Default::default()
             };
         }
-        cam_trajectory::build_trajectory(machining, cam, analysis, profile.rotary_config())
+        let mut trajectory =
+            cam_trajectory::build_trajectory(machining, cam, analysis, profile.rotary_config());
+        if profile.support.enabled {
+            let mut previous_a = profile.initial_a;
+            let mut extra_rows = 0.0;
+            for movement in &trajectory.moves {
+                let span = (movement.pose.a - previous_a).abs();
+                extra_rows += ((span / crate::cam_support::ANGLE_STEP).ceil() - 1.0).max(0.0);
+                previous_a = movement.pose.a;
+                if !span.is_finite() || extra_rows > 2_000_000.0 {
+                    trajectory.error = Some("托架联动细分超出输出容量，请检查初始 A 和旋转设置".into());
+                    break;
+                }
+            }
+        }
+        trajectory
     })
 }
 fn program(
     run: &mut Run,
     trajectory: &cam_trajectory::MachineTrajectory,
     profile: &gcode::GCodeProfile,
+    section: Option<&cam_analysis::TubeSection>,
 ) -> Result<Option<Arc<crate::gcode_program::Program>>, String> {
     run.phase(8, "G-code 生成", || {
         (trajectory.error.is_none()
             && !trajectory.moves.is_empty()
             && !trajectory.unit_ranges.is_empty())
-        .then(|| Arc::new(gcode::render_gcode(trajectory, profile)))
+        .then(|| Arc::new(gcode::render_gcode(trajectory, profile, section)))
     })
 }
 
@@ -353,7 +373,7 @@ fn calculate(
         Source::Cached(machining) => (machining, None, old, analysis),
     };
     let trajectory = trajectory(run, &machining, &cam, &mut analysis, profile, &error)?;
-    let program = program(run, &trajectory, profile)?;
+    let program = program(run, &trajectory, profile, analysis.tube_section.as_ref())?;
     Ok(Calculated {
         machining,
         error,
@@ -394,7 +414,12 @@ fn prepare(mut candidate: Candidate, run: &mut Run) -> Result<Output, String> {
         &candidate.profile,
         &error,
     )?;
-    let program = program(run, &trajectory, &candidate.profile)?;
+    let program = program(
+        run,
+        &trajectory,
+        &candidate.profile,
+        analysis.tube_section.as_ref(),
+    )?;
     Ok(Output::Opened(Prepared {
         candidate,
         display,

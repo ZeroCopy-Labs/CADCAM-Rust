@@ -1,10 +1,12 @@
 //! CAM ribbon, machining tree and contextual inspector. All edits share formal transactions.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bevy_egui::egui;
 
 use crate::{
-    cam::UnitId, cam_analysis::PlanUnit, CamAnalysisUiAction, SelectionState, ViewerState,
+    CamAnalysisUiAction, SelectionState, ViewerState,
+    cam::UnitId,
+    cam_analysis::{OrderEdit, PlanUnit},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -407,6 +409,13 @@ pub fn panels(
                 close = ui.small_button("×").on_hover_text("收起左侧面板").clicked();
             });
             status(ui, state, commands);
+            if !selection.reorder_clicks.is_empty() {
+                ui.small(format!(
+                    "已点选 {} / {} · 顺序实时更新",
+                    selection.reorder_clicks.len(),
+                    selection.cam_selected.len()
+                ));
+            }
             ui.separator();
             let ready = editing_available(state);
             let pane = state.cam_workspace.ui.pane;
@@ -425,11 +434,11 @@ pub fn panels(
                                 commands.push(Command::Analysis(action));
                             }
                             ui.separator();
-                            plan_groups(ui, state, selection, commands, true, &mut revealed);
+                            execution_list(ui, state, selection, commands, &mut revealed);
                         }
                         LeftPane::Tree => {
                             ui.small("点击选择 · 双击定位 · 右键编辑");
-                            plan_groups(ui, state, selection, commands, false, &mut revealed);
+                            plan_groups(ui, state, selection, commands, &mut revealed);
                         }
                     });
             });
@@ -488,27 +497,209 @@ pub fn panels(
     rects
 }
 
+struct OrderDrag {
+    version: (u64, crate::cam_sync::Inputs),
+    units: BTreeSet<UnitId>,
+}
+
+fn execution_list(
+    ui: &mut egui::Ui,
+    state: &ViewerState,
+    selection: &mut SelectionState,
+    commands: &mut Vec<Command>,
+    revealed: &mut bool,
+) {
+    let version = (state.load_version, state.derived.inputs);
+    let rows: Vec<_> = state
+        .analysis
+        .plan
+        .groups
+        .iter()
+        .flat_map(|group| group.units.iter().map(move |unit| (group.group_id, unit)))
+        .collect();
+    if rows.is_empty() {
+        ui.weak("暂无加工单元");
+        return;
+    }
+    ui.strong(if state.analysis.execution_order.is_empty() {
+        "执行顺序"
+    } else {
+        "人工执行顺序"
+    });
+    ui.small("拖动 ≡ 到目标行上方或下方。拖动已选行可整批移动。");
+
+    let top = ui.cursor().top();
+    let height = ui.spacing().interact_size.y;
+    let stride = height + ui.spacing().item_spacing.y;
+    let clip = ui.clip_rect();
+    let first = (((clip.top() - top) / stride).floor() as usize).min(rows.len());
+    let end = (((clip.bottom() - top) / stride).ceil() as usize).clamp(first, rows.len());
+    let part_ids: BTreeSet<_> = state
+        .analysis
+        .groups
+        .iter()
+        .filter(|group| group.left_section.is_some())
+        .map(|group| group.id)
+        .collect();
+    if let Some(index) = state
+        .cam_workspace
+        .ui
+        .reveal
+        .and_then(|id| rows.iter().position(|(_, unit)| unit.unit_id == id))
+    {
+        let y = top + index as f32 * stride;
+        ui.scroll_to_rect(
+            egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), y..=y + height),
+            Some(egui::Align::Center),
+        );
+        *revealed = true;
+    }
+    if egui::DragAndDrop::payload::<OrderDrag>(ui.ctx()).is_some_and(|drag| drag.version == version)
+    {
+        if let Some(pointer) = ui
+            .ctx()
+            .pointer_interact_pos()
+            .filter(|p| clip.contains(*p))
+        {
+            let edge = 24.0;
+            let bottom = top + rows.len() as f32 * stride - ui.spacing().item_spacing.y;
+            let up = if top < clip.top() {
+                (edge - (pointer.y - clip.top())).max(0.0)
+            } else {
+                0.0
+            };
+            let down = if bottom > clip.bottom() {
+                (edge - (clip.bottom() - pointer.y)).max(0.0)
+            } else {
+                0.0
+            };
+            if up != down && pointer.y >= top {
+                ui.scroll_with_delta_animation(
+                    egui::vec2(0.0, (up - down) * 0.35),
+                    egui::style::ScrollAnimation::none(),
+                );
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+
+    ui.add_space(first as f32 * stride);
+    for (index, &(group_id, unit)) in rows.iter().enumerate().take(end).skip(first) {
+        let target = unit.unit_id;
+        let response = ui
+            .push_id(target.0, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_min_size(egui::vec2(ui.available_width(), height));
+                    let handle = ui
+                        .add(egui::Button::new("≡").sense(egui::Sense::drag()))
+                        .on_hover_text("拖动调整执行顺序");
+                    if handle.drag_started() {
+                        let units = if selection.cam_selected.contains(&target) {
+                            selection.cam_selected.clone()
+                        } else {
+                            [target].into_iter().collect()
+                        };
+                        handle.dnd_set_drag_payload(OrderDrag { version, units });
+                    }
+                    order_buttons(
+                        ui,
+                        target,
+                        index.checked_sub(1).map(|i| rows[i].1.unit_id),
+                        rows.get(index + 1).map(|(_, u)| u.unit_id),
+                        commands,
+                    );
+                    if part_ids.contains(&group_id) {
+                        ui.small(format!("成品 {}", group_id + 1));
+                    }
+                    row(ui, state, selection, unit, commands, revealed);
+                })
+                .response
+            })
+            .inner;
+        if let Some(payload) = response
+            .dnd_hover_payload::<OrderDrag>()
+            .filter(|drag| drag.version == version && !drag.units.contains(&target))
+        {
+            let after = ui
+                .ctx()
+                .pointer_interact_pos()
+                .is_some_and(|p| p.y > response.rect.center().y);
+            let y = if after {
+                response.rect.bottom()
+            } else {
+                response.rect.top()
+            };
+            ui.painter()
+                .hline(response.rect.x_range(), y, ui.visuals().selection.stroke);
+            if response.dnd_release_payload::<OrderDrag>().is_some() {
+                commands.push(order_move(payload.units.clone(), target, after));
+            }
+        }
+    }
+    ui.add_space((rows.len() - end) as f32 * stride);
+}
+
+fn order_move(units: BTreeSet<UnitId>, target: UnitId, after: bool) -> Command {
+    Command::Analysis(CamAnalysisUiAction {
+        order_edit: Some(OrderEdit::Move {
+            units,
+            target,
+            after,
+        }),
+        ..Default::default()
+    })
+}
+
+fn order_buttons(
+    ui: &mut egui::Ui,
+    unit: UnitId,
+    previous: Option<UnitId>,
+    next: Option<UnitId>,
+    commands: &mut Vec<Command>,
+) {
+    for (label, neighbor, after, hint) in [
+        ("↑", previous, false, "提前一位"),
+        ("↓", next, true, "推迟一位"),
+    ] {
+        if ui
+            .add_enabled(neighbor.is_some(), egui::Button::new(label).small())
+            .on_hover_text(hint)
+            .clicked()
+        {
+            if let Some(target) = neighbor {
+                commands.push(order_move([unit].into_iter().collect(), target, after));
+            }
+        }
+    }
+}
+
 fn plan_groups(
     ui: &mut egui::Ui,
     state: &ViewerState,
     selection: &mut SelectionState,
     commands: &mut Vec<Command>,
-    ordered: bool,
     revealed: &mut bool,
 ) {
     if state.analysis.plan.groups.is_empty() {
         ui.weak("暂无加工安排，请打开图纸或检查端面设置。");
     }
+    let mut units_by_group = BTreeMap::<_, Vec<_>>::new();
     for group in &state.analysis.plan.groups {
+        units_by_group.entry(group.group_id).or_default().extend(&group.units);
+    }
+    for group in &state.analysis.plan.groups {
+        let Some(units) = units_by_group.remove(&group.group_id) else {
+            continue;
+        };
         let is_part = state
             .analysis
             .groups
             .iter()
             .any(|g| g.id == group.group_id && g.left_section.is_some());
-        if !is_part && group.units.len() == 1 {
+        if !is_part && units.len() == 1 {
             ui.horizontal(|ui| {
-                ui.weak(if group.units[0].machining_cut { "修边/未配对" } else { "组外" });
-                row(ui, state, selection, &group.units[0], commands, revealed);
+                ui.weak(if units[0].machining_cut { "修边/未配对" } else { "组外" });
+                row(ui, state, selection, units[0], commands, revealed);
             });
             continue;
         }
@@ -520,10 +711,10 @@ fn plan_groups(
                 "组外/修边"
             },
             group.group_id + 1,
-            group.units.len()
+            units.len()
         );
         let reveal = state.cam_workspace.ui.reveal;
-        let contains = reveal.is_some_and(|id| group.units.iter().any(|u| u.unit_id == id));
+        let contains = reveal.is_some_and(|id| units.iter().any(|u| u.unit_id == id));
         let header = egui::CollapsingHeader::new(title)
             .id_salt(("cam_tree_group", state.load_version, group.group_id))
             .default_open(state.analysis.plan.groups.len() == 1)
@@ -547,7 +738,7 @@ fn plan_groups(
                     choose(
                         ui,
                         &mut selection.cam_selected,
-                        group.units.iter().map(|u| u.unit_id).collect(),
+                        units.iter().map(|u| u.unit_id).collect(),
                     );
                 }
                 if let Some(part) = state
@@ -567,39 +758,13 @@ fn plan_groups(
                     };
                     if part.left_section.is_some() || part.right_section.is_some() {
                         ui.small(format!(
-                            "左 {} → 右 {}",
+                            "左端面 {} · 右端面 {}",
                             section_label(part.left_section),
                             section_label(part.right_section)
                         ));
                     }
                 }
-                if ordered {
-                    for (index, unit) in group.units.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            for (delta, title, neighbor) in [
-                                (-1, "↑", index.checked_sub(1)),
-                                (1, "↓", index.checked_add(1)),
-                            ] {
-                                let can_move = !unit.machining_cut
-                                    && neighbor
-                                        .and_then(|i| group.units.get(i))
-                                        .is_some_and(|u| !u.machining_cut);
-                                if ui
-                                    .add_enabled(can_move, egui::Button::new(title).small())
-                                    .clicked()
-                                {
-                                    commands.push(Command::Analysis(CamAnalysisUiAction {
-                                        move_unit: Some((group.group_id, index, delta)),
-                                        ..Default::default()
-                                    }));
-                                }
-                            }
-                            row(ui, state, selection, unit, commands, revealed);
-                        });
-                    }
-                    return;
-                }
-                for unit in group.units.iter().filter(|u| {
+                for unit in units.iter().filter(|u| {
                     u.machining_cut
                         && state.analysis.end_cut_side(u.unit_id)
                             != crate::cam_analysis::EndCutSide::Right
@@ -607,17 +772,16 @@ fn plan_groups(
                     row(ui, state, selection, unit, commands, revealed);
                 }
                 let mut zones = BTreeSet::new();
-                for unit in group.units.iter().filter(|u| !u.machining_cut) {
+                for unit in units.iter().filter(|u| !u.machining_cut) {
                     if !zones.insert(unit.zone) {
                         continue;
                     }
-                    let units: Vec<_> = group
-                        .units
-                        .iter()
+                    let zone_units: Vec<_> = units
+                        .iter().copied()
                         .filter(|u| !u.machining_cut && u.zone == unit.zone)
                         .collect();
-                    let contains = reveal.is_some_and(|id| units.iter().any(|u| u.unit_id == id));
-                    egui::CollapsingHeader::new(format!("{} · {}", unit.zone.label(), units.len()))
+                    let contains = reveal.is_some_and(|id| zone_units.iter().any(|u| u.unit_id == id));
+                    egui::CollapsingHeader::new(format!("{} · {}", unit.zone.label(), zone_units.len()))
                         .id_salt((
                             "cam_tree_zone",
                             state.load_version,
@@ -631,15 +795,15 @@ fn plan_groups(
                                 choose(
                                     ui,
                                     &mut selection.cam_selected,
-                                    units.iter().map(|u| u.unit_id).collect(),
+                                    zone_units.iter().map(|u| u.unit_id).collect(),
                                 );
                             }
-                            for unit in units {
+                            for unit in zone_units {
                                 row(ui, state, selection, unit, commands, revealed);
                             }
                         });
                 }
-                for unit in group.units.iter().filter(|u| {
+                for unit in units.iter().filter(|u| {
                     u.machining_cut
                         && state.analysis.end_cut_side(u.unit_id)
                             == crate::cam_analysis::EndCutSide::Right
@@ -649,7 +813,7 @@ fn plan_groups(
             });
         if header.header_response.double_clicked() {
             commands.push(Command::Locate(
-                group.units.iter().map(|u| u.unit_id).collect(),
+                units.iter().map(|u| u.unit_id).collect(),
             ));
         }
     }
@@ -1024,38 +1188,22 @@ pub fn context_actions(
         }));
     }
     if units.len() == 1 {
-        if let Some(id) = units.first() {
-            if let Some((g, index)) = state.analysis.plan.groups.iter().find_map(|g| {
-                g.units
-                    .iter()
-                    .position(|u| u.unit_id == *id)
-                    .map(|i| (g, i))
-            }) {
-                let ordinary = !g.units[index].machining_cut;
+        let id = *units.first().unwrap();
+        let mut previous = None;
+        let mut sequence = state.analysis.plan.units();
+        while let Some(unit) = sequence.next() {
+            if unit.unit_id == id {
                 ui.horizontal(|ui| {
-                    for (delta, label, enabled) in [
-                        (
-                            -1,
-                            "顺序 ↑",
-                            ordinary && index > 0 && !g.units[index - 1].machining_cut,
-                        ),
-                        (
-                            1,
-                            "顺序 ↓",
-                            ordinary
-                                && index + 1 < g.units.len()
-                                && !g.units[index + 1].machining_cut,
-                        ),
-                    ] {
-                        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
-                            command = Some(Command::Analysis(CamAnalysisUiAction {
-                                move_unit: Some((g.group_id, index, delta)),
-                                ..Default::default()
-                            }));
-                        }
+                    ui.label("顺序");
+                    let mut moves = Vec::new();
+                    order_buttons(ui, id, previous, sequence.next().map(|u| u.unit_id), &mut moves);
+                    if let Some(movement) = moves.pop() {
+                        command = Some(movement);
                     }
                 });
+                break;
             }
+            previous = Some(unit.unit_id);
         }
     }
     if units.is_empty() {
@@ -1240,7 +1388,7 @@ pub fn execute(
         }
         Command::Clear => {
             selection.cam_selected.clear();
-            selection.reorder_clicks = None;
+            selection.reorder_clicks.clear();
         }
         Command::Settings => {
             state.cam_parameters.dismiss();

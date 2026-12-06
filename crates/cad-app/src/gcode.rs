@@ -9,6 +9,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::cam_analysis::TubeSection;
+use crate::cam_support::{ANGLE_STEP, SupportAxes, SupportConfig};
 use crate::cam_trajectory::{
     ArcPlane, MachineMove, MachineMoveKind, MachinePose, MachineTrajectory, UnitRuleKeys,
 };
@@ -44,6 +46,7 @@ pub struct GCodeProfile {
     pub same_zone_clearance: f64,
     pub transfer: crate::cam_trajectory::TransferConfig,
     pub fly: crate::cam_fly::FlyConfig,
+    pub support: SupportConfig,
     pub arc_output: bool,
     pub keep_continuous_angle: bool,
     pub use_initial_position: bool,
@@ -93,6 +96,7 @@ impl Default for GCodeProfile {
             same_zone_clearance: 0.0,
             transfer: crate::cam_trajectory::TransferConfig::default(),
             fly: crate::cam_fly::FlyConfig::default(),
+            support: SupportConfig::default(),
             arc_output: true,
             keep_continuous_angle: true,
             use_initial_position: false,
@@ -115,6 +119,7 @@ impl GCodeProfile {
             .or_else(|| self.a_validation_error())
             .or_else(|| self.transfer.validation_error())
             .or_else(|| self.fly.validation_error())
+            .or_else(|| self.support.validation_error())
             .or_else(|| self.smoothing_validation_error())
         {
             return Some(error);
@@ -137,6 +142,9 @@ impl GCodeProfile {
         if self.decimals > 9 {
             return Some("小数位不能超过 9");
         }
+        if self.support.enabled && (!self.standard_rapid() || !self.standard_cutting()) {
+            return Some("托架联动需要标准 G00 和 G01 运动指令");
+        }
         if ![
             self.initial_x,
             self.initial_y,
@@ -149,6 +157,14 @@ impl GCodeProfile {
             return Some("初始机床位置包含非法数值");
         }
         None
+    }
+
+    fn standard_rapid(&self) -> bool {
+        matches!(self.rapid.trim().to_ascii_uppercase().as_str(), "G0" | "G00")
+    }
+
+    fn standard_cutting(&self) -> bool {
+        matches!(self.cutting.trim().to_ascii_uppercase().as_str(), "G1" | "G01")
     }
 
     pub fn smoothing_validation_error(&self) -> Option<&'static str> {
@@ -266,11 +282,20 @@ impl GCodeProfile {
 pub fn render_gcode(
     trajectory: &MachineTrajectory,
     profile: &GCodeProfile,
+    section: Option<&TubeSection>,
 ) -> crate::gcode_program::Program {
     use crate::gcode_program::{BlockKind, Builder};
     if trajectory.error.is_some() {
         return Default::default();
     }
+    let support = if profile.support.enabled {
+        let Some(section) = section else {
+            return Default::default();
+        };
+        Some(SupportAxes::new(profile.support, section, profile.decimals))
+    } else {
+        None
+    };
     let mut lines = Builder::new(
         &trajectory.unit_ranges,
         trajectory.moves.len(),
@@ -307,7 +332,13 @@ pub fn render_gcode(
                 }
                 cutting = movement.kind.is_cutting();
             }
-            push_movement(&mut lines, movement, profile, &mut previous_pose);
+            push_movement(
+                &mut lines,
+                movement,
+                profile,
+                &mut previous_pose,
+                support.as_ref(),
+            );
         }
         if cutting {
             lines.set_block(BlockKind::UnitEnd);
@@ -457,33 +488,23 @@ fn push_movement(
     movement: &MachineMove,
     profile: &GCodeProfile,
     previous_pose: &mut Option<MachinePose>,
+    support: Option<&SupportAxes>,
 ) {
     match movement.kind {
-        MachineMoveKind::Rapid => lines.movement(
-            rapid_line(movement, profile),
-            movement.pose,
-            movement.kind,
-            matches!(
-                profile.rapid.trim().to_ascii_uppercase().as_str(),
-                "G0" | "G00"
-            ),
-            None,
-        ),
-        MachineMoveKind::FlyTransfer | MachineMoveKind::Cutting => {
-            push_linear(lines, movement, profile)
-        }
         MachineMoveKind::Arc {
             clockwise,
             plane,
             center,
         } => {
             let Some(start) = *previous_pose else {
-                push_linear(lines, movement, profile);
+                push_straight(lines, movement, profile, support);
                 *previous_pose = Some(movement.pose);
                 return;
             };
             if !profile.arc_output {
-                push_arc_polyline(lines, movement, start, center, clockwise, plane, profile);
+                push_arc_polyline(
+                    lines, movement, start, center, clockwise, plane, profile, support,
+                );
                 *previous_pose = Some(movement.pose);
                 return;
             }
@@ -492,6 +513,7 @@ fn push_movement(
                 ArcPlane::XZ => "G18",
                 ArcPlane::YZ => "G19",
             });
+            // A stays modal on the planar arc, so the support keeps its last commanded position.
             lines.movement(
                 arc_line(movement, start, center, clockwise, plane, profile),
                 movement.pose,
@@ -500,30 +522,78 @@ fn push_movement(
                 Some(start),
             );
         }
+        _ => {
+            if let Some(support) = support {
+                let end = movement.pose;
+                let start = previous_pose.unwrap_or(MachinePose {
+                    a: profile.initial_a,
+                    ..end
+                });
+                let delta = end.a - start.a;
+                if previous_pose.is_none()
+                    && format_number(start.a, profile.decimals)
+                        != format_number(end.a, profile.decimals)
+                {
+                    push_straight(
+                        lines,
+                        &MachineMove {
+                            kind: MachineMoveKind::Rapid,
+                            pose: start,
+                        },
+                        profile,
+                        Some(support),
+                    );
+                }
+                let steps = (delta.abs() / ANGLE_STEP).ceil() as usize;
+                for step in 1..steps {
+                    let t = step as f64 / steps as f64;
+                    let pose = MachinePose {
+                        x: start.x + (end.x - start.x) * t,
+                        y: start.y + (end.y - start.y) * t,
+                        z: start.z + (end.z - start.z) * t,
+                        a: start.a + delta * t,
+                    };
+                    push_straight(
+                        lines,
+                        &MachineMove {
+                            kind: movement.kind,
+                            pose,
+                        },
+                        profile,
+                        Some(support),
+                    );
+                }
+            }
+            push_straight(lines, movement, profile, support);
+        }
     }
     *previous_pose = Some(movement.pose);
 }
 
-fn push_linear(
+fn push_straight(
     lines: &mut crate::gcode_program::Builder,
     movement: &MachineMove,
     profile: &GCodeProfile,
+    support: Option<&SupportAxes>,
 ) {
-    let kind = if movement.kind == MachineMoveKind::FlyTransfer {
-        movement.kind
-    } else {
-        MachineMoveKind::Cutting
-    };
-    lines.movement(
-        cutting_line(movement, profile),
-        movement.pose,
-        kind,
-        matches!(
-            profile.cutting.trim().to_ascii_uppercase().as_str(),
-            "G1" | "G01"
+    let (kind, code, standard) = match movement.kind {
+        MachineMoveKind::Rapid => (movement.kind, &profile.rapid, profile.standard_rapid()),
+        MachineMoveKind::FlyTransfer => {
+            (movement.kind, &profile.cutting, profile.standard_cutting())
+        }
+        _ => (
+            MachineMoveKind::Cutting,
+            &profile.cutting,
+            profile.standard_cutting(),
         ),
-        None,
-    );
+    };
+    let pose = movement.pose;
+    let a = format_number(pose.a, profile.decimals);
+    let mut line = format!("{code} {} A{a}", format_axis_xyz(pose, profile.decimals));
+    if let Some(support) = support {
+        support.append_words(&mut line, &a);
+    }
+    lines.movement(line, pose, kind, standard, None);
 }
 
 fn push_arc_polyline(
@@ -534,6 +604,7 @@ fn push_arc_polyline(
     clockwise: bool,
     plane: ArcPlane,
     profile: &GCodeProfile,
+    support: Option<&SupportAxes>,
 ) {
     let end = movement.pose;
     let (start_u, start_v, end_u, end_v, radius, fixed) = match plane {
@@ -563,7 +634,7 @@ fn push_arc_polyline(
         ),
     };
     if !radius.is_finite() || radius <= 1.0e-9 {
-        push_linear(lines, movement, profile);
+        push_straight(lines, movement, profile, support);
         return;
     }
     let start_angle = start_v.atan2(start_u);
@@ -579,7 +650,7 @@ fn push_arc_polyline(
         }
     }
     if delta.abs() <= 1.0e-9 {
-        push_linear(lines, movement, profile);
+        push_straight(lines, movement, profile, support);
         return;
     }
     let tolerance = profile.arc_tolerance.max(1.0e-6);
@@ -612,19 +683,9 @@ fn push_arc_polyline(
             kind: MachineMoveKind::Cutting,
             pose: MachinePose { x, y, z, a: end.a },
         };
-        push_linear(lines, &point, profile);
+        push_straight(lines, &point, profile, support);
     }
-    push_linear(lines, movement, profile);
-}
-
-fn rapid_line(movement: &MachineMove, profile: &GCodeProfile) -> String {
-    let axis = format_axis(movement.pose, profile.decimals);
-    format!("{} {}", profile.rapid, axis)
-}
-
-fn cutting_line(movement: &MachineMove, profile: &GCodeProfile) -> String {
-    let axis = format_axis(movement.pose, profile.decimals);
-    format!("{} {}", profile.cutting, axis)
+    push_straight(lines, movement, profile, support);
 }
 
 fn arc_line(
@@ -658,16 +719,6 @@ fn format_axis_xyz(pose: MachinePose, decimals: usize) -> String {
         format_number(pose.x, decimals),
         format_number(pose.y, decimals),
         format_number(pose.z, decimals)
-    )
-}
-
-fn format_axis(pose: MachinePose, decimals: usize) -> String {
-    format!(
-        "X{} Y{} Z{} A{}",
-        format_number(pose.x, decimals),
-        format_number(pose.y, decimals),
-        format_number(pose.z, decimals),
-        format_number(pose.a, decimals)
     )
 }
 
@@ -754,7 +805,7 @@ mod tests {
         let mut profile = GCodeProfile::default();
         profile.arc_output = false;
         profile.arc_tolerance = 0.05;
-        let text = render_gcode(&trajectory, &profile).text;
+        let text = render_gcode(&trajectory, &profile, None).text;
         assert!(!text.contains("G02"));
         assert!(!text.contains("G03"));
         assert!(text.lines().filter(|line| line.starts_with("G01")).count() > 1);
