@@ -1,7 +1,7 @@
 # Rust workspace: CAD core + Bevy/wgpu viewer.
 [workspace]
 resolver = "2"
-members = ["crates/cad-core", "crates/cad-app"]
+members = ["crates/cad-core", "crates/cad-app", "tools/machine-code"]
 default-members = ["crates/cad-app"]
 
 # Keep the GNU executable loadable as embedded dependency debug data grows.

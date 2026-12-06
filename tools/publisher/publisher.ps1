@@ -1,16 +1,23 @@
 #Requires -Version 7.2
 [CmdletBinding()]
-param()
+param([string]$MigrateIssuer)
 
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
 Add-Type -Path (Join-Path $PSScriptRoot '..\licensing\IssuerCrypto.cs')
 . (Join-Path $PSScriptRoot 'operations.ps1')
-[System.Windows.Forms.Application]::EnableVisualStyles()
-
 $script:projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+if ($MigrateIssuer) {
+    Import-LegacyIssuer $MigrateIssuer
+    Write-Host '原签发身份已迁移至当前 Windows 用户，原公钥继续使用。'
+    return
+}
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
 $script:productPath = Join-Path $script:projectRoot 'resource\product.json'
+$script:iconPath = Join-Path $script:projectRoot 'resource\G.ico'
+$script:iconDraft = $null
 $script:buildProcess = $null
 $script:buildLog = Join-Path $script:projectRoot 'build\publisher-build.log'
 $script:buildErrorLog = Join-Path $script:projectRoot 'build\publisher-build-error.log'
@@ -62,29 +69,27 @@ function Assert-Product($Data) {
 function Save-Product([string]$Path) {
     $data = Get-ProductData
     $json = ($data | ConvertTo-Json -Depth 3) + [Environment]::NewLine
-    $temporaryPath = "$Path.tmp"
-    try {
-        [IO.File]::WriteAllText($temporaryPath, $json, [Text.UTF8Encoding]::new($false))
-        [IO.File]::Move($temporaryPath, $Path, $true)
-    } finally {
-        if (Test-Path -LiteralPath $temporaryPath) { Remove-Item -LiteralPath $temporaryPath }
-    }
+    Write-PublisherFile $Path ([Text.Encoding]::UTF8.GetBytes($json))
     $script:status.Text = "已保存：$Path。重新构建后，标题、帮助和 EXE 属性同步更新。"
 }
 
+function Save-BuildResources {
+    Save-Product $script:productPath
+    if ($script:iconDraft) { Write-PublisherFile $script:iconPath $script:iconDraft }
+}
+
 $script:form = [Windows.Forms.Form]::new()
-$script:form.Text = 'CAD/CAM 发行工具'
+$script:form.Text = 'CAD/CAM 发行与授权'
 $script:form.StartPosition = 'CenterScreen'
 $script:form.Size = [Drawing.Size]::new(900, 780)
 $script:form.MinimumSize = [Drawing.Size]::new(700, 600)
-$script:form.Font = [Drawing.Font]::new('Microsoft YaHei UI', 10)
-$iconPath = Join-Path $script:projectRoot 'resource\G.ico'
-if (Test-Path -LiteralPath $iconPath) { $script:form.Icon = [Drawing.Icon]::new($iconPath) }
+$script:form.Font = [Drawing.Font]::new('Microsoft YaHei UI', 12)
+if (Test-Path -LiteralPath $script:iconPath) { $script:form.Icon = [Drawing.Icon]::new($script:iconPath) }
 
 $tabs = [Windows.Forms.TabControl]::new()
 $tabs.Dock = 'Fill'
 $detailsTab = [Windows.Forms.TabPage]::new('发行资料')
-$releaseTab = [Windows.Forms.TabPage]::new('签名与客户包')
+$releaseTab = [Windows.Forms.TabPage]::new('授权与发布')
 $tabs.TabPages.Add($detailsTab)
 $tabs.TabPages.Add($releaseTab)
 $script:form.Controls.Add($tabs)
@@ -92,13 +97,13 @@ $layout = [Windows.Forms.TableLayoutPanel]::new()
 $layout.Dock = 'Fill'
 $layout.Padding = [Windows.Forms.Padding]::new(16)
 $layout.ColumnCount = 2
-$layout.RowCount = 9
+$layout.RowCount = 10
 [void]$layout.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Absolute', 155))
 [void]$layout.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent', 100))
 $detailsTab.Controls.Add($layout)
 
 $intro = [Windows.Forms.Label]::new()
-$intro.Text = '先填写发行资料，再切换“签名与客户包”签名或构建客户包。程序版本由 Cargo 管理。开发构建可继续使用下方按钮。'
+$intro.Text = '填写软件名称与发行资料，选择 Windows 图标，再到“授权与发布”构建客户包。程序版本由 Cargo 管理。'
 $intro.Dock = 'Fill'
 $intro.AutoSize = $true
 $layout.Controls.Add($intro, 0, 0)
@@ -128,10 +133,37 @@ foreach ($key in $script:fields.Keys) {
     $row++
 }
 
+$iconRow = [Windows.Forms.FlowLayoutPanel]::new(); $iconRow.Dock = 'Fill'
+$iconPreview = [Windows.Forms.PictureBox]::new()
+$iconPreview.Size = [Drawing.Size]::new(36, 36); $iconPreview.SizeMode = 'Zoom'
+if ($script:form.Icon) { $iconPreview.Image = $script:form.Icon.ToBitmap() }
+$iconRow.Controls.Add($iconPreview)
+$selectIcon = [Windows.Forms.Button]::new(); $selectIcon.Text = '选择程序图标…'; $selectIcon.AutoSize = $true
+$selectIcon.Add_Click({
+    $dialog = [Windows.Forms.OpenFileDialog]::new(); $dialog.Filter = 'Windows 图标 (*.ico)|*.ico'
+    try {
+        if ($dialog.ShowDialog($script:form) -ne 'OK') { return }
+        if ((Get-Item -LiteralPath $dialog.FileName).Length -gt 4MB) { throw 'ICO 文件不能超过 4 MiB。' }
+        $bytes = [IO.File]::ReadAllBytes($dialog.FileName)
+        $stream = [IO.MemoryStream]::new($bytes)
+        try {
+            $icon = [Drawing.Icon]::new($stream)
+            try { $bitmap = $icon.ToBitmap() } finally { $icon.Dispose() }
+        } finally { $stream.Dispose() }
+        if ($iconPreview.Image) { $iconPreview.Image.Dispose() }
+        $iconPreview.Image = $bitmap
+        $script:iconDraft = $bytes
+        $script:status.Text = '已选择图标。保存构建信息或打包时应用。'
+    } catch { Show-ToolError $_.Exception.Message } finally { $dialog.Dispose() }
+})
+$iconRow.Controls.Add($selectIcon)
+$layout.Controls.Add($iconRow, 1, 7)
+[void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', 46))
+
 $actions = [Windows.Forms.FlowLayoutPanel]::new()
 $actions.Dock = 'Fill'
 $actions.WrapContents = $true
-$layout.Controls.Add($actions, 0, 7)
+$layout.Controls.Add($actions, 0, 8)
 $layout.SetColumnSpan($actions, 2)
 [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', 94))
 
@@ -157,19 +189,25 @@ Add-ToolButton '导出资料…' {
     $dialog = [Windows.Forms.SaveFileDialog]::new()
     $dialog.Filter = '发行信息 (*.json)|*.json'
     $dialog.FileName = 'product.json'
+    $dialog.InitialDirectory = $PSScriptRoot
     if ($dialog.ShowDialog($script:form) -eq 'OK') {
         try { Save-Product $dialog.FileName } catch { Show-ToolError $_.Exception.Message }
     }
     $dialog.Dispose()
 }
 Add-ToolButton '保存构建信息' {
-    try { Save-Product $script:productPath } catch { Show-ToolError $_.Exception.Message }
+    try { Save-BuildResources } catch { Show-ToolError $_.Exception.Message }
 }
 Add-ToolButton '保存并构建开发版' {
+    $issuer = $null
     try {
-        Save-Product $script:productPath
+        $issuer = Get-ReleaseIssuer
+        if (-not (Use-ReleaseIssuer $issuer -ForBuild)) { return }
+        Save-BuildResources
         Start-PublisherBuild (Join-Path $script:projectRoot 'build.ps1') '构建开发版'
-    } catch { Show-ToolError $_.Exception.Message }
+    } catch { Show-ToolError $_.Exception.Message } finally {
+        if ($issuer) { $issuer.Key.Dispose() }
+    }
 }
 Add-ToolButton '查看构建日志' {
     try {
@@ -199,7 +237,7 @@ $script:status = [Windows.Forms.Label]::new()
 $script:status.Dock = 'Fill'
 $script:status.AutoEllipsis = $true
 $script:status.Text = '准备就绪'
-$layout.Controls.Add($script:status, 0, 8)
+$layout.Controls.Add($script:status, 0, 9)
 $layout.SetColumnSpan($script:status, 2)
 [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', 62))
 
@@ -207,6 +245,10 @@ $timer = [Windows.Forms.Timer]::new()
 . (Join-Path $PSScriptRoot 'release_panel.ps1')
 $timer.Interval = 500
 $timer.Add_Tick({
+    if ($script:buildProcess -and -not $script:buildProcess.HasExited) {
+        $stage = Get-Content -LiteralPath $script:buildLog -Tail 1 -Encoding utf8 -ErrorAction SilentlyContinue
+        if ($stage) { $script:status.Text = $stage }
+    }
     if ($script:buildProcess -and $script:buildProcess.HasExited) {
         $timer.Stop()
         $script:buildProcess.WaitForExit()
@@ -221,6 +263,8 @@ $timer.Add_Tick({
                     $result = Get-Content -LiteralPath $script:releaseResult -Raw -Encoding utf8 | ConvertFrom-Json
                     $script:status.Text = "客户包已生成：$($result.archive)；构建归档：$($result.record)"
                 } catch { $script:status.Text = '构建进程结束，但没有可用的打包结果，请查看日志。'; Show-ToolError $script:status.Text }
+            } elseif ($script:buildKind -eq '构建机器码工具') {
+                $script:status.Text = '机器码工具已生成：build\机器码工具.exe，可单独发给用户。'
             } else { $script:status.Text = '构建成功：build\cargo\debug\cad-app.exe。当前构建仍为开发版。' }
         } else {
             $script:status.Text = "构建失败（退出码 $code），请查看构建日志。"
@@ -240,7 +284,7 @@ try {
     try { Read-Product $script:productPath } catch { Show-ToolError $_.Exception.Message }
     [void]$script:form.ShowDialog()
 } finally {
-    $script:signingPassword.Clear()
+    if ($iconPreview.Image) { $iconPreview.Image.Dispose() }
     $timer.Dispose()
     $script:form.Dispose()
 }

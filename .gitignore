@@ -3,6 +3,10 @@
 /target/
 /Cargo.lock
 /temp/
+/tools/publisher/CADCAM-*-win64-*/
+/tools/publisher/CADCAM-*-win64-*.zip
+/tools/publisher/CADCAM-*-win64-*.zip.tmp
+/tools/publisher/.CADCAM-*-win64-*.building/
 
 # Issuer secrets and customer license material never belong in the repository.
 *.private.pem

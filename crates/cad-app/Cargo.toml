@@ -8,7 +8,7 @@ description = "Bevy + wgpu viewer for the CAD core"
 cad-core = { path = "../cad-core" }
 bevy = { version = "0.20.0", default-features = false, features = ["2d", "3d", "tonemapping_luts"] }
 bevy_egui = "0.43.1"
-egui_extras = { version = "0.36", default-features = false, features = ["svg"] }
+image = { version = "0.25.10", default-features = false, features = ["ico"] }
 rfd = "0.17.2"
 serde = { version = "1", features = ["derive"] }
 toml = "1"

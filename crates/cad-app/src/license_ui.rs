@@ -11,9 +11,6 @@ pub enum Action {
 pub fn details(ui: &mut egui::Ui, state: &mut licensing::State) {
     ui.heading("软件授权");
     ui.label(state.status());
-    if let Some(customer) = state.customer() {
-        ui.label(format!("授权客户：{customer}"));
-    }
     if let Some(id) = state.license_id() {
         ui.label(format!("许可证编号：{id}"));
     }
@@ -23,54 +20,20 @@ pub fn details(ui: &mut egui::Ui, state: &mut licensing::State) {
     ui.separator();
     match state.machine() {
         Ok(machine) => {
-            ui.label("本机机器码（仅包含标识摘要）");
+            ui.label("本机机器码");
             ui.add(egui::Label::new(egui::RichText::new(&machine.code).monospace()).wrap());
             if ui.button("复制机器码").clicked() {
                 ui.ctx().copy_text(machine.code.clone());
             }
-            ui.small(format!(
-                "绑定方式：{}；更换机器后需重新签发。",
-                machine.source
-            ));
         }
         Err(error) => {
             ui.colored_label(egui::Color32::LIGHT_RED, error);
         }
     }
-    let key_id = state.key_id();
-    let has_key = key_id.is_some();
-    if let Some(key) = key_id {
-        ui.add(egui::Label::new(format!("签发公钥摘要：{key}")).wrap());
-    }
     ui.add_space(8.0);
-    ui.label("申请客户名称");
-    ui.add(
-        egui::TextEdit::singleline(&mut state.request_customer)
-            .char_limit(200)
-            .desired_width(f32::INFINITY),
-    );
     ui.horizontal_wrapped(|ui| {
         if ui
-            .add_enabled(
-                has_key && state.machine().is_ok(),
-                egui::Button::new("导出授权申请…"),
-            )
-            .clicked()
-        {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_title("导出本机授权申请")
-                .add_filter("授权申请", &["cadcam-request"])
-                .set_file_name("machine.cadcam-request")
-                .save_file()
-            {
-                state.message = match state.export_request(&path) {
-                    Ok(()) => format!("已导出申请：{}。请发送给发行人签发。", path.display()),
-                    Err(error) => error,
-                };
-            }
-        }
-        if ui
-            .add_enabled(has_key, egui::Button::new("导入许可证…"))
+            .add_enabled(state.has_key(), egui::Button::new("导入许可证…"))
             .clicked()
         {
             if let Some(path) = rfd::FileDialog::new()
@@ -93,8 +56,9 @@ pub fn details(ui: &mut egui::Ui, state: &mut licensing::State) {
         ui.add(egui::Label::new(&state.message).wrap());
     }
     ui.add_space(8.0);
-    ui.small("申请文件不会包含原始硬件序列号；本流程不自动联网。许可证保存在：");
-    ui.add(egui::Label::new(licensing::license_path().display().to_string()).wrap());
+    if let Ok(path) = licensing::license_path() {
+        ui.small(format!("许可证位置：{}", path.display()));
+    }
 }
 
 pub fn locked(
@@ -120,7 +84,7 @@ pub fn locked(
         ui.separator();
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.set_max_width(760.0);
-            ui.label("导出本机申请 → 联系发行人 → 导入许可证。激活后可继续使用 CAD/CAM。");
+            ui.label("复制机器码发给发行方，收到许可证后导入。");
             ui.add_space(12.0);
             details(ui, state);
             if has_drawing {

@@ -10,15 +10,26 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct Controls {
     pub open: bool,
     tab: usize,
-    loaders_installed: bool,
+    icon_loaded: bool,
+    product_icon: Option<egui::TextureHandle>,
     release_open: bool,
 }
 
 impl Controls {
     pub fn prepare(&mut self, ctx: &egui::Context) {
-        if !self.loaders_installed {
-            egui_extras::install_image_loaders(ctx);
-            self.loaders_installed = true;
+        if !self.icon_loaded {
+            if let Ok(icon) = image::load_from_memory_with_format(
+                include_bytes!("../../../resource/G.ico"),
+                image::ImageFormat::Ico,
+            ) {
+                let icon = icon.to_rgba8();
+                let color = egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width() as usize, icon.height() as usize],
+                    icon.as_raw(),
+                );
+                self.product_icon = Some(ctx.load_texture("product_icon", color, egui::TextureOptions::LINEAR));
+            }
+            self.icon_loaded = true;
         }
     }
 
@@ -28,8 +39,7 @@ impl Controls {
                 "快速入门  F1",
                 "CAD 操作",
                 "CAM 操作",
-                "关于软件",
-                "软件授权",
+                "关于与授权",
             ]
             .iter()
             .enumerate()
@@ -63,7 +73,9 @@ impl Controls {
             ui.set_min_size(size);
             ui.set_max_size(size);
             ui.horizontal(|ui| {
-                logo(ui, 40.0);
+                if let Some(icon) = &self.product_icon {
+                    ui.image((icon.id(), egui::vec2(40.0, 40.0)));
+                }
                 ui.vertical(|ui| {
                     ui.heading(&branding.info.name);
                     ui.label(format!("帮助 · 版本 {VERSION}"));
@@ -74,7 +86,7 @@ impl Controls {
             });
             ui.separator();
             ui.horizontal_wrapped(|ui| {
-                for (index, title) in ["快速入门", "CAD 操作", "CAM 操作", "关于软件", "软件授权"]
+                for (index, title) in ["快速入门", "CAD 操作", "CAM 操作", "关于与授权"]
                     .iter()
                     .enumerate()
                 {
@@ -90,21 +102,17 @@ impl Controls {
                     0 => quick_start(ui),
                     1 => cad_help(ui),
                     2 => cam_help(ui),
-                    3 => about(ui, branding, &mut self.release_open),
-                    _ => crate::license_ui::details(ui, license),
+                    _ => {
+                        about(ui, branding, &mut self.release_open);
+                        ui.separator();
+                        crate::license_ui::details(ui, license);
+                    }
                 });
         });
         if close || response.should_close() {
             self.open = false;
         }
     }
-}
-
-pub fn logo(ui: &mut egui::Ui, size: f32) {
-    ui.add(
-        egui::Image::new(egui::include_image!("../../../resource/G.svg"))
-            .fit_to_exact_size(egui::vec2(size, size)),
-    );
 }
 
 fn quick_start(ui: &mut egui::Ui) {

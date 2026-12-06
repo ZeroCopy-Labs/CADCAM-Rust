@@ -1,0 +1,15 @@
+[package]
+name = "cadcam-machine-code"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_System_SystemInformation", "Win32_System_Registry",
+    "Win32_System_DataExchange", "Win32_System_Memory",
+    "Win32_UI_WindowsAndMessaging",
+] }

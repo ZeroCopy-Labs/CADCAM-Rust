@@ -16,10 +16,15 @@ function Assert-Inputs($Job) {
     if ((Get-FileHash -LiteralPath (Join-Path $jobDirectory 'release.cadcam-branding') -Algorithm SHA256).Hash -cne $Job.branding_sha256) {
         throw '签名发行文件发生变化，请重新打包。'
     }
-    foreach ($file in @('resource/product.json', 'resource/license-public.pem', 'resource/G.ico', 'resource/G.svg', 'Cargo.lock')) {
+    foreach ($file in @('resource/product.json', 'resource/license-public.pem', 'resource/G.ico', 'Cargo.lock')) {
+        if ($file -eq 'Cargo.lock' -and -not $Job.inputs.ContainsKey($file)) { continue }
         if ((Get-FileHash -LiteralPath (Join-Path $root $file) -Algorithm SHA256).Hash -cne $Job.inputs[$file]) {
             throw "构建输入发生变化：$file。请停止其他修改后重新打包。"
         }
+    }
+    if ($Job.license_sha256 -and
+        (Get-FileHash -LiteralPath (Join-Path $jobDirectory 'license.cadcam-license') -Algorithm SHA256).Hash -cne $Job.license_sha256) {
+        throw '本机许可证在打包过程中发生变化。'
     }
 }
 function New-ChildPath([string]$Parent, [string]$Name) {
@@ -85,9 +90,31 @@ try {
     foreach ($field in @('name', 'publisher', 'contact', 'website', 'description', 'notes')) {
         if ($payload.product.$field -cne $product.$field) { throw '签名发行资料与构建资料不一致。' }
     }
+    $activation = '首开后复制本机机器码发给发行方，再导入收到的许可证。'
+    $licensePath = $null
+    if ($job.license_sha256) {
+        $licensePath = Join-Path $jobDirectory 'license.cadcam-license'
+        if ((Get-Item -LiteralPath $licensePath).Length -gt 65536) { throw '许可证文件过大。' }
+        $license = [IO.File]::ReadAllText($licensePath) | ConvertFrom-Json
+        $claimsBytes = [Convert]::FromBase64String($license.payload)
+        if (-not [IssuerCrypto]::Verify($public, $claimsBytes, $license.signature)) { throw '客户包许可证验签失败。' }
+        $claims = [Text.Encoding]::UTF8.GetString($claimsBytes) | ConvertFrom-Json
+        if ($claims.schema -ne 2 -or $claims.purpose -cne 'CADCAM-Rust/offline-license/v2' -or
+            $claims.product_id -cne 'CADCAM-Rust' -or $claims.scope -cne 'full' -or
+            $claims.machine_code -cnotmatch '\A[0-9a-f]{64}\z') { throw '客户包许可证内容无效。' }
+        if ($claims.expires_at -and $claims.expires_at -le [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) {
+            throw '客户包许可证已到期。'
+        }
+        $activation = '许可证已放在程序旁。请在对应机器上解压整个包并启动，即可激活。'
+    }
     $target = 'x86_64-pc-windows-gnu'
-    $metadataText = & cargo metadata --locked --format-version 1 --filter-platform $target
-    if ($LASTEXITCODE -ne 0) { throw '无法读取锁定的 Cargo 依赖。' }
+    Write-Host '==> 读取构建依赖'
+    $metadataText = & cargo metadata --offline --format-version 1 --filter-platform $target 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        $metadataText = & cargo metadata --format-version 1 --filter-platform $target
+        if ($LASTEXITCODE -ne 0) { throw '无法准备 Cargo 依赖。' }
+    }
+    $job.inputs['Cargo.lock'] = (Get-FileHash -LiteralPath 'Cargo.lock' -Algorithm SHA256).Hash
     $metadata = $metadataText | ConvertFrom-Json
     $app = $metadata.packages | Where-Object { $_.name -eq 'cad-app' -and -not $_.source } | Select-Object -First 1
     if (-not $app) { throw '找不到 cad-app 构建目标。' }
@@ -120,6 +147,7 @@ try {
     $executable = Join-Path $metadata.target_directory "$target\release\cad-app.exe"
     Copy-Item -LiteralPath $executable -Destination (Join-Path $staging 'cad-app.exe')
     Copy-Item -LiteralPath $brandingPath -Destination (Join-Path $staging 'release.cadcam-branding')
+    if ($licensePath) { Copy-Item -LiteralPath $licensePath -Destination (Join-Path $staging 'license.cadcam-license') }
     $gcc = (Get-Command gcc -ErrorAction Stop).Source
     Write-Host '==> 检查并收集 PE 运行依赖'
     $runtime = @(Copy-Runtime $executable $staging $gcc)
@@ -129,7 +157,7 @@ try {
     foreach ($node in $metadata.resolve.nodes) { [void]$resolved.Add($node.id) }
     $dependencies = @($metadata.packages | Where-Object { $_.source -and $resolved.Contains($_.id) } | Sort-Object name, version)
     $notices = [Collections.Generic.List[string]]::new()
-    $notices.Add("# Third-party notices`n`n本目录保留本构建依赖的声明与源码材料。原始版权、许可证及字体/资源许可位于对应 sources ZIP 中；MPL 组件的源码也随包提供。这些许可不因软件授权或显示名称变化而改变。`n")
+    $notices.Add("# Third-party notices`n`n本目录保留本构建依赖的声明与源码材料。原始版权、许可证及字体/资源许可位于 sources 目录的归档中。Cargo .crate 是 gzip 压缩的 tar 源码包。`n")
     $manifest = [Collections.Generic.List[object]]::new()
     $index = 0
     foreach ($dependency in $dependencies) {
@@ -137,8 +165,17 @@ try {
         $sourceDirectory = Split-Path -Parent $dependency.manifest_path
         $sourceName = "$($dependency.name)-$($dependency.version).zip"
         if ($sourceName -notmatch '^[a-zA-Z0-9_.+-]+\.zip$') { throw '依赖归档名称无效。' }
-        if (Get-ChildItem -LiteralPath $sourceDirectory -Recurse -Force -Attributes ReparsePoint | Select-Object -First 1) { throw '依赖源码包含链接，请核对后再归档。' }
-        [IO.Compression.ZipFile]::CreateFromDirectory($sourceDirectory, (Join-Path $sources $sourceName), [IO.Compression.CompressionLevel]::Optimal, $false)
+        $registrySource = Split-Path -Parent $sourceDirectory
+        $registry = Split-Path -Parent (Split-Path -Parent $registrySource)
+        $cacheName = "$($dependency.name)-$($dependency.version).crate"
+        $cached = Join-Path $registry "cache\$(Split-Path -Leaf $registrySource)\$cacheName"
+        if (Test-Path -LiteralPath $cached -PathType Leaf) {
+            $sourceName = $cacheName
+            Copy-Item -LiteralPath $cached -Destination (Join-Path $sources $sourceName)
+        } else {
+            if (Get-ChildItem -LiteralPath $sourceDirectory -Recurse -Force -Attributes ReparsePoint | Select-Object -First 1) { throw '依赖源码包含链接，请核对后再归档。' }
+            [IO.Compression.ZipFile]::CreateFromDirectory($sourceDirectory, (Join-Path $sources $sourceName), [IO.Compression.CompressionLevel]::Fastest, $false)
+        }
         $notices.Add("- $($dependency.name) $($dependency.version) — $($dependency.license) — $($dependency.repository) — sources/$sourceName")
         $manifest.Add([ordered]@{ name = $dependency.name; version = $dependency.version; license = $dependency.license; repository = $dependency.repository; source_archive = "sources/$sourceName" })
         $index++
@@ -159,18 +196,18 @@ try {
     [void][IO.Directory]::CreateDirectory($rustNotices)
     Copy-Item -LiteralPath (Join-Path $rustDocs 'licenses') -Destination (Join-Path $rustNotices 'licenses') -Recurse
     Get-ChildItem -LiteralPath $rustDocs -File -Filter 'COPYRIGHT*' | Copy-Item -Destination $rustNotices
-    $buildInfo = [ordered]@{ product = $product.name; version = $app.version; target = $target; utc = [DateTimeOffset]::UtcNow.ToString('O'); revision = $revision; rust = $rustVersion; cargo = $cargoVersion; runtime = $runtime; dependency_count = $dependencies.Count }
+    $buildInfo = [ordered]@{ product = $product.name; version = $app.version; target = $target; utc = [DateTimeOffset]::UtcNow.ToString('O'); revision = $revision; rust = $rustVersion; cargo = $cargoVersion; runtime = $runtime; dependency_count = $dependencies.Count; machine_license_included = [bool]$licensePath }
     Write-Json (Join-Path $staging 'build-info.json') $buildInfo
     Write-Json (Join-Path $record 'build-info.json') ([ordered]@{ build = $buildInfo; dirty_files = $dirty; inputs = $job.inputs; command = "cargo build -p cad-app --release --locked --target $target" })
     $instructions = @"
 $($product.name) $($app.version)
 
 将整个 ZIP 解压到可写目录，双击 cad-app.exe 或启动程序.cmd。
-首次使用导出本机授权申请，联系发行人，再导入本机许可证。
+$activation
 帮助按 F1 打开，技术支持：$($product.contact)
 需要 Windows x64、可用的显卡驱动及中文系统字体；GPU/驱动兼容性以实际机器验收为准。
 licenses/sources 保留依赖源码、版权与许可（包括 MPL 组件），不受本软件许可证限制。
-不包含签发工具、私钥和客户许可证。逐行播放不代表实际机床运行时间。
+签发工具和私钥由发行方保管。逐行播放不代表实际机床运行时间。
 "@
     [IO.File]::WriteAllText((Join-Path $staging '开始使用.txt'), $instructions, [Text.UTF8Encoding]::new($false))
     [IO.File]::WriteAllText((Join-Path $staging '启动程序.cmd'), "@echo off`r`ncd /d `"%~dp0`"`r`nstart `"`" `"%~dp0cad-app.exe`"`r`n", [Text.Encoding]::ASCII)
@@ -180,7 +217,7 @@ licenses/sources 保留依赖源码、版权与许可（包括 MPL 组件），�
     })
     Write-Json (Join-Path $staging 'files.sha256.json') $hashes
     Write-Host '==> 压缩客户包'
-    [IO.Compression.ZipFile]::CreateFromDirectory($staging, $archiveTemporary, [IO.Compression.CompressionLevel]::Optimal, $false)
+    [IO.Compression.ZipFile]::CreateFromDirectory($staging, $archiveTemporary, [IO.Compression.CompressionLevel]::Fastest, $false)
     # All move targets were resolved and checked under the selected output directory above.
     [IO.Directory]::Move($staging, $final)
     [IO.File]::Move($archiveTemporary, $archive, $false)

@@ -12,7 +12,7 @@ fn main() {
     if std::env::var("PROFILE").as_deref() != Ok("debug") {
         match license_key::embedded() {
             Ok(Some(_)) => {}
-            Ok(None) => panic!("正式构建必须先用 tools/licensing 安装签发公钥"),
+            Ok(None) => panic!("请通过 tools/publisher 构建正式版以配置签发身份"),
             Err(error) => panic!("正式构建的签发公钥无效：{error}"),
         }
     }

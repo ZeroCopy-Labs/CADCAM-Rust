@@ -1,8 +1,8 @@
 //! Offline license verification and operation guard. No signing secret exists in the client.
 use base64::{engine::general_purpose::STANDARD, Engine};
-use rsa::{pkcs8::EncodePublicKey, pss, signature::Verifier, RsaPublicKey};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use rsa::{pss, signature::Verifier, RsaPublicKey};
+use serde::Deserialize;
+use sha2::Sha256;
 use std::{
     io::Read,
     path::{Path, PathBuf},
@@ -12,7 +12,9 @@ use std::{
 use crate::{license_machine::Machine, ViewerState};
 
 pub const PRODUCT_ID: &str = "CADCAM-Rust";
-pub const PURPOSE: &str = "CADCAM-Rust/offline-license/v1";
+const PURPOSE_V1: &str = "CADCAM-Rust/offline-license/v1";
+const PURPOSE_V2: &str = "CADCAM-Rust/offline-license/v2";
+const LICENSE_FILENAME: &str = "license.cadcam-license";
 const MAX_FILE_SIZE: u64 = 64 * 1024;
 
 #[derive(Deserialize)]
@@ -29,9 +31,9 @@ struct Claims {
     purpose: String,
     product_id: String,
     license_id: String,
-    customer: String,
+    customer: Option<String>,
     machine_code: String,
-    machine_source: String,
+    machine_source: Option<String>,
     issued_at: u64,
     expires_at: Option<u64>,
     scope: String,
@@ -44,7 +46,6 @@ pub struct State {
     error: String,
     checked: Instant,
     pub message: String,
-    pub request_customer: String,
 }
 
 impl Default for State {
@@ -56,7 +57,6 @@ impl Default for State {
             error: String::new(),
             checked: Instant::now(),
             message: String::new(),
-            request_customer: String::new(),
         };
         state.reload();
         state
@@ -64,8 +64,12 @@ impl Default for State {
 }
 
 impl State {
-    pub fn allowed(&self) -> bool {
+    pub fn has_key(&self) -> bool {
         matches!(self.key, Ok(Some(_)))
+    }
+
+    pub fn allowed(&self) -> bool {
+        self.has_key()
             && self
                 .claims
                 .as_ref()
@@ -80,10 +84,6 @@ impl State {
             };
         }
         self.error.clone()
-    }
-
-    pub fn customer(&self) -> Option<&str> {
-        self.claims.as_ref().map(|claims| claims.customer.as_str())
     }
 
     pub fn license_id(&self) -> Option<&str> {
@@ -114,16 +114,6 @@ impl State {
         self.machine.as_ref().map_err(String::as_str)
     }
 
-    pub fn key_id(&self) -> Option<String> {
-        self.key
-            .as_ref()
-            .ok()?
-            .as_ref()?
-            .to_public_key_der()
-            .ok()
-            .map(|der| format!("{:x}", Sha256::digest(der.as_bytes())))
-    }
-
     pub fn refresh_if_due(&mut self) {
         if self.checked.elapsed() >= Duration::from_secs(30) {
             self.reload();
@@ -146,7 +136,13 @@ impl State {
                 return;
             }
         }
-        let result = read_bounded(&license_path()).and_then(|bytes| self.verify(&bytes));
+        let result = license_path()
+            .and_then(|path| match path.try_exists() {
+                Ok(true) => read_bounded(&path),
+                Ok(false) => read_bounded(&user_data_dir().join(LICENSE_FILENAME)),
+                Err(error) => Err(format!("无法访问程序目录内的许可证：{error}")),
+            })
+            .and_then(|bytes| self.verify(&bytes));
         match result {
             Ok(claims) => {
                 self.claims = Some(claims);
@@ -160,44 +156,13 @@ impl State {
         let bytes = read_bounded(path)?;
         let claims = self.verify(&bytes)?;
         valid_time(&claims)?;
-        let destination = license_path();
-        if let Some(parent) = destination.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("无法创建授权目录：{e}"))?;
-        }
+        let destination = license_path()?;
         cad_core::write_file(&destination, &bytes, false)
-            .map_err(|e| format!("无法保存许可证：{e}"))?;
+            .map_err(|e| format!("无法将许可证保存到程序目录 {}：{e}", destination.display()))?;
         self.claims = Some(claims);
         self.error.clear();
         self.checked = Instant::now();
         Ok(())
-    }
-
-    pub fn export_request(&self, path: &Path) -> Result<(), String> {
-        let issuer_key_id = self
-            .key_id()
-            .ok_or_else(|| "请发行人安装有效公钥并重新构建后再导出申请".to_string())?;
-        #[derive(Serialize)]
-        struct Request<'a> {
-            schema: u32,
-            product_id: &'a str,
-            machine_code: &'a str,
-            machine_source: &'a str,
-            issuer_key_id: Option<String>,
-            requested_customer: &'a str,
-            app_version: &'a str,
-        }
-        let machine = self.machine().map_err(str::to_string)?;
-        let request = Request {
-            schema: 1,
-            product_id: PRODUCT_ID,
-            machine_code: &machine.code,
-            machine_source: machine.source,
-            issuer_key_id: Some(issuer_key_id),
-            requested_customer: self.request_customer.trim(),
-            app_version: crate::app_ui::VERSION,
-        };
-        let bytes = serde_json::to_vec_pretty(&request).map_err(|e| e.to_string())?;
-        cad_core::write_file(path, &bytes, false).map_err(|e| e.to_string())
     }
 
     fn verify(&self, bytes: &[u8]) -> Result<Claims, String> {
@@ -225,8 +190,7 @@ impl State {
             .map_err(|_| "许可证签名无效或签发公钥不匹配".to_string())?;
         let claims: Claims =
             serde_json::from_slice(&payload).map_err(|_| "许可证内容无效".to_string())?;
-        if claims.schema != 1
-            || claims.purpose != PURPOSE
+        if !matches!((claims.schema, claims.purpose.as_str()), (1, PURPOSE_V1) | (2, PURPOSE_V2))
             || claims.product_id != PRODUCT_ID
             || claims.scope != "full"
         {
@@ -234,14 +198,21 @@ impl State {
         }
         if claims.license_id.trim().is_empty()
             || claims.license_id.len() > 128
-            || claims.customer.trim().is_empty()
-            || claims.customer.chars().count() > 200
-            || claims.customer.contains('\0')
         {
-            return Err("许可证客户或编号无效".into());
+            return Err("许可证编号无效".into());
         }
         let machine = self.machine().map_err(str::to_string)?;
-        if claims.machine_code != machine.code || claims.machine_source != machine.source {
+        if claims.schema == 1 && !claims.customer.as_deref().is_some_and(|name| {
+            !name.trim().is_empty() && name.chars().count() <= 200 && !name.contains('\0')
+        }) {
+            return Err("旧版许可证内容无效".into());
+        }
+        if claims.schema == 2 && (claims.customer.is_some() || claims.machine_source.is_some()) {
+            return Err("许可证内容不符合当前版本".into());
+        }
+        if claims.machine_code != machine.code
+            || (claims.schema == 1 && claims.machine_source.as_deref() != Some(machine.source))
+        {
             return Err("许可证不属于本机；更换主板/机器后需重新申请授权".into());
         }
         if claims.issued_at > i64::MAX as u64
@@ -287,12 +258,16 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-pub fn license_path() -> PathBuf {
+pub fn license_path() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("无法读取程序路径：{e}"))?;
+    Ok(exe.with_file_name(LICENSE_FILENAME))
+}
+
+pub fn user_data_dir() -> PathBuf {
     std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
         .join(PRODUCT_ID)
-        .join("license.cadcam-license")
 }
 
 pub fn require(state: &mut ViewerState) -> bool {
