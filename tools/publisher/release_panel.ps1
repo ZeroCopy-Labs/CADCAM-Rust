@@ -23,17 +23,17 @@ $script:machineInput = [Windows.Forms.TextBox]::new()
 $script:machineInput.Dock = 'Fill'
 $script:machineInput.Font = [Drawing.Font]::new('Consolas', 12)
 $releaseLayout.Controls.Add($script:machineInput, 1, 1)
-$script:importedRequest = $null
-$script:machineInput.Add_TextChanged({ $script:importedRequest = $null })
-$importRequest = [Windows.Forms.Button]::new(); $importRequest.Text = '导入…'; $importRequest.Dock = 'Fill'
-$importRequest.Add_Click({
+$importCode = [Windows.Forms.Button]::new(); $importCode.Text = '导入…'; $importCode.Dock = 'Fill'
+$importCode.Add_Click({
     $dialog = [Windows.Forms.OpenFileDialog]::new()
-    $dialog.Filter = '机器码文件 (*.cadcam-request;*.txt)|*.cadcam-request;*.txt'
+    $dialog.Filter = '机器码文本 (*.txt)|*.txt'
     try {
-        if ($dialog.ShowDialog($script:form) -eq 'OK') { Import-LicenseRequest $dialog.FileName }
+        if ($dialog.ShowDialog($script:form) -ne 'OK') { return }
+        if ((Get-Item -LiteralPath $dialog.FileName).Length -gt 65536) { throw '机器码文本不能超过 64 KiB。' }
+        $script:machineInput.Text = Read-MachineCode ([IO.File]::ReadAllText($dialog.FileName))
     } catch { Show-ToolError $_.Exception.Message } finally { $dialog.Dispose() }
 })
-$releaseLayout.Controls.Add($importRequest, 2, 1)
+$releaseLayout.Controls.Add($importCode, 2, 1)
 $term = [Windows.Forms.FlowLayoutPanel]::new(); $term.Dock = 'Fill'
 $script:limitLicense = [Windows.Forms.CheckBox]::new(); $script:limitLicense.Text = '指定到期日期'; $script:limitLicense.AutoSize = $true
 $script:licenseDate = [Windows.Forms.DateTimePicker]::new(); $script:licenseDate.Format = 'Short'; $script:licenseDate.Enabled = $false
@@ -100,7 +100,7 @@ $package.Add_Click({
     try {
         if ($dialog.ShowDialog($script:form) -ne 'OK') { return }
         $issuer = Get-ReleaseIssuer
-        $license = if (-not [string]::IsNullOrWhiteSpace($script:machineInput.Text)) { New-SignedLicense $issuer -ForPackage } else { '' }
+        $license = if (-not [string]::IsNullOrWhiteSpace($script:machineInput.Text)) { New-SignedLicense $issuer } else { '' }
         $signed = New-SignedBranding $issuer
         if (-not (Use-ReleaseIssuer $issuer -ForBuild)) { return }
         Save-BuildResources

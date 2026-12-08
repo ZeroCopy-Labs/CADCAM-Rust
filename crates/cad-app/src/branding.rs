@@ -130,7 +130,11 @@ fn read(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 fn local_path() -> PathBuf {
-    crate::licensing::user_data_dir().join("branding.cadcam-branding")
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+        .join(PRODUCT_ID)
+        .join("branding.cadcam-branding")
 }
 
 fn package_path() -> Option<PathBuf> {

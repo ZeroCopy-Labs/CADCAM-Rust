@@ -8,16 +8,15 @@ fn main() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONINFORMATION, MB_YESNO};
 
     match license_machine::identify() {
-        Ok(machine) => {
-            let prompt = format!("本机机器码\n{}\n\n是否复制到剪贴板？", machine.code);
+        Ok(code) => {
+            let prompt = format!("本机机器码\n{code}\n\n是否复制到剪贴板？");
             if message(&prompt, MB_YESNO | MB_ICONINFORMATION) == IDYES {
-                if copy_code(&machine.code) {
+                if copy_code(&code) {
                     message("已复制机器码。请将它粘贴并发送给发行方。", MB_ICONINFORMATION);
                 } else {
                     message("剪贴板暂不可用，请关闭占用剪贴板的程序后重试。", 0);
                 }
             }
-            let _ = machine.source;
         }
         Err(error) => {
             message(&error, 0);
@@ -81,7 +80,7 @@ fn copy_code(code: &str) -> bool {
 #[cfg(not(windows))]
 fn main() {
     match license_machine::identify() {
-        Ok(machine) => println!("{} ({})", machine.code, machine.source),
+        Ok(code) => println!("{code}"),
         Err(error) => eprintln!("{error}"),
     }
 }

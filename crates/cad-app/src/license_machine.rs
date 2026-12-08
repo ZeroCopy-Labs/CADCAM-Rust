@@ -1,22 +1,14 @@
 //! Stable, local-only machine binding. Raw identifiers are never written into requests.
 use sha2::{Digest, Sha256};
 
-pub struct Machine {
-    pub code: String,
-    pub source: &'static str,
-}
-
-pub fn identify() -> Result<Machine, String> {
+pub fn identify() -> Result<String, String> {
     let (source, identifier) = identifier()?;
     let mut hash = Sha256::new();
     hash.update(b"CADCAM-Rust/machine/v1\0");
     hash.update(source.as_bytes());
     hash.update(b"\0");
     hash.update(identifier);
-    Ok(Machine {
-        code: format!("{:x}", hash.finalize()),
-        source,
-    })
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 #[cfg(windows)]

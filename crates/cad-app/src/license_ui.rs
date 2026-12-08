@@ -19,11 +19,11 @@ pub fn details(ui: &mut egui::Ui, state: &mut licensing::State) {
     }
     ui.separator();
     match state.machine() {
-        Ok(machine) => {
+        Ok(code) => {
             ui.label("本机机器码");
-            ui.add(egui::Label::new(egui::RichText::new(&machine.code).monospace()).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(code).monospace()).wrap());
             if ui.button("复制机器码").clicked() {
-                ui.ctx().copy_text(machine.code.clone());
+                ui.ctx().copy_text(code.to_owned());
             }
         }
         Err(error) => {

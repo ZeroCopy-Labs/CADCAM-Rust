@@ -42,14 +42,7 @@ function Get-ConfiguredIssuerId {
 }
 
 function Get-ReleaseIssuer {
-    $configuredId = Get-ConfiguredIssuerId
-    $directory = Get-IssuerDirectory
-    $path = Join-Path $directory 'issuer.bin'
-    $migrated = $null
-    if ($configuredId) {
-        $migrated = Join-Path $directory "$configuredId.bin"
-        if (Test-Path -LiteralPath $migrated -PathType Leaf) { $path = $migrated }
-    }
+    $path = Join-Path (Get-IssuerDirectory) 'issuer.bin'
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
         $newKey = [Security.Cryptography.RSA]::Create(3072)
         try {
@@ -65,9 +58,6 @@ function Get-ReleaseIssuer {
         $key = [IssuerCrypto]::OpenManaged($plain)
         $public = $key.ExportSubjectPublicKeyInfoPem()
         $id = [IssuerCrypto]::PublicKeyId($public)
-        if ($path -eq $migrated -and $id -cne $configuredId) {
-            throw '本机迁移的签发身份与项目公钥不匹配。'
-        }
         return @{ Key = $key; Public = $public; Id = $id }
     } catch {
         if ($key) { $key.Dispose() }
@@ -79,7 +69,7 @@ function Use-ReleaseIssuer($Issuer, [switch]$ForBuild) {
     $configuredId = Get-ConfiguredIssuerId
     if ($configuredId -ceq $Issuer.Id) { return $true }
     if ($configuredId) {
-        if (-not $ForBuild) { throw '当前客户端使用旧签发身份。请先迁移旧身份，或构建使用本机身份的新客户端。' }
+        if (-not $ForBuild) { throw '本机签发身份与项目公钥不匹配。请先构建使用本机身份的客户端。' }
         $answer = [Windows.Forms.MessageBox]::Show(
             $script:form,
             '此项目已有签发身份。切换后，使用旧身份签发的许可证无法用于新构建。要改用本机签发身份并继续构建吗？',
@@ -89,22 +79,6 @@ function Use-ReleaseIssuer($Issuer, [switch]$ForBuild) {
     $path = Join-Path $script:projectRoot 'resource\license-public.pem'
     Write-PublisherFile $path ([Text.Encoding]::UTF8.GetBytes($Issuer.Public))
     return $true
-}
-
-function Import-LegacyIssuer([string]$Path) {
-    $id = Get-ConfiguredIssuerId
-    if (-not $id) { throw '项目需保留旧构建使用的公钥，才能迁移对应的身份。' }
-    if ((Get-Item -LiteralPath $Path).Length -gt 16384) { throw '旧密钥文件过大。' }
-    $password = Read-Host '输入旧密钥密码以完成一次性迁移' -MaskInput
-    $key = [IssuerCrypto]::OpenLegacy([IO.File]::ReadAllText($Path), $password)
-    try {
-        $public = $key.ExportSubjectPublicKeyInfoPem()
-        if ([IssuerCrypto]::PublicKeyId($public) -cne $id) { throw '旧签发身份与项目当前公钥不匹配。' }
-        Save-ManagedIssuer $key (Join-Path (Get-IssuerDirectory) "$id.bin")
-    } finally {
-        $key.Dispose()
-        $password = $null
-    }
 }
 
 function New-PublisherSignature($Payload, $Issuer) {
@@ -129,27 +103,8 @@ function Read-MachineCode([string]$Text) {
     return $code
 }
 
-function Import-LicenseRequest([string]$Path) {
-    if ((Get-Item -LiteralPath $Path).Length -gt 65536) { throw '机器码文件不能超过 64 KiB。' }
-    $text = [IO.File]::ReadAllText($Path)
-    if ($text.TrimStart().StartsWith('{')) {
-        $data = $text | ConvertFrom-Json -AsHashtable
-        if ($data.schema -notin @(1, 2) -or $data.product_id -cne 'CADCAM-Rust' -or
-            $data.issuer_key_id -cnotmatch '\A[0-9a-f]{64}\z') { throw '申请文件的产品或公钥摘要无效。' }
-        $script:machineInput.Text = Read-MachineCode $data.machine_code
-        $script:importedRequest = @{ Code = $script:machineInput.Text; Issuer = $data.issuer_key_id }
-    } else {
-        $script:machineInput.Text = Read-MachineCode $text
-        $script:importedRequest = $null
-    }
-}
-
-function New-SignedLicense($Issuer, [switch]$ForPackage) {
+function New-SignedLicense($Issuer) {
     $code = Read-MachineCode $script:machineInput.Text
-    if (-not $ForPackage -and $script:importedRequest -and $script:importedRequest.Code -ceq $code -and
-        $script:importedRequest.Issuer -cne $Issuer.Id) {
-        throw '本机签发身份与申请文件中的公钥不匹配。可为该机器构建新的已授权客户包。'
-    }
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     $expires = $null
     if ($script:limitLicense.Checked) {

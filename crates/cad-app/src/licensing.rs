@@ -9,11 +9,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crate::{license_machine::Machine, ViewerState};
+use crate::ViewerState;
 
 pub const PRODUCT_ID: &str = "CADCAM-Rust";
-const PURPOSE_V1: &str = "CADCAM-Rust/offline-license/v1";
-const PURPOSE_V2: &str = "CADCAM-Rust/offline-license/v2";
+const PURPOSE: &str = "CADCAM-Rust/offline-license/v2";
 const LICENSE_FILENAME: &str = "license.cadcam-license";
 const MAX_FILE_SIZE: u64 = 64 * 1024;
 
@@ -31,9 +30,7 @@ struct Claims {
     purpose: String,
     product_id: String,
     license_id: String,
-    customer: Option<String>,
     machine_code: String,
-    machine_source: Option<String>,
     issued_at: u64,
     expires_at: Option<u64>,
     scope: String,
@@ -41,7 +38,7 @@ struct Claims {
 
 pub struct State {
     key: Result<Option<RsaPublicKey>, String>,
-    machine: Result<Machine, String>,
+    machine: Result<String, String>,
     claims: Option<Claims>,
     error: String,
     checked: Instant,
@@ -110,8 +107,8 @@ impl State {
         })
     }
 
-    pub fn machine(&self) -> Result<&Machine, &str> {
-        self.machine.as_ref().map_err(String::as_str)
+    pub fn machine(&self) -> Result<&str, &str> {
+        self.machine.as_deref().map_err(String::as_str)
     }
 
     pub fn refresh_if_due(&mut self) {
@@ -127,7 +124,7 @@ impl State {
             Ok(Some(_)) => {}
             Ok(None) => {
                 self.error =
-                    "本程序未配置有效签发公钥，CAD/CAM 功能已禁用；请发行人安装公钥后重新构建"
+                    "本程序未配置有效签发公钥，CAD/CAM 功能已禁用。请发行方通过发行工具重新构建"
                         .into();
                 return;
             }
@@ -137,11 +134,7 @@ impl State {
             }
         }
         let result = license_path()
-            .and_then(|path| match path.try_exists() {
-                Ok(true) => read_bounded(&path),
-                Ok(false) => read_bounded(&user_data_dir().join(LICENSE_FILENAME)),
-                Err(error) => Err(format!("无法访问程序目录内的许可证：{error}")),
-            })
+            .and_then(|path| read_bounded(&path))
             .and_then(|bytes| self.verify(&bytes));
         match result {
             Ok(claims) => {
@@ -171,7 +164,7 @@ impl State {
             .as_ref()
             .map_err(Clone::clone)?
             .as_ref()
-            .ok_or_else(|| "本构建尚未配置签发公钥，请发行人安装公钥后重新构建".to_string())?;
+            .ok_or_else(|| "本构建尚未配置签发公钥，请发行方通过发行工具重新构建".to_string())?;
         let envelope: Envelope =
             serde_json::from_slice(bytes).map_err(|_| "许可证格式无效".to_string())?;
         let payload = STANDARD
@@ -190,29 +183,17 @@ impl State {
             .map_err(|_| "许可证签名无效或签发公钥不匹配".to_string())?;
         let claims: Claims =
             serde_json::from_slice(&payload).map_err(|_| "许可证内容无效".to_string())?;
-        if !matches!((claims.schema, claims.purpose.as_str()), (1, PURPOSE_V1) | (2, PURPOSE_V2))
+        if claims.schema != 2
+            || claims.purpose != PURPOSE
             || claims.product_id != PRODUCT_ID
             || claims.scope != "full"
         {
             return Err("许可证版本、用途、产品或授权范围不匹配".into());
         }
-        if claims.license_id.trim().is_empty()
-            || claims.license_id.len() > 128
-        {
+        if claims.license_id.trim().is_empty() || claims.license_id.len() > 128 {
             return Err("许可证编号无效".into());
         }
-        let machine = self.machine().map_err(str::to_string)?;
-        if claims.schema == 1 && !claims.customer.as_deref().is_some_and(|name| {
-            !name.trim().is_empty() && name.chars().count() <= 200 && !name.contains('\0')
-        }) {
-            return Err("旧版许可证内容无效".into());
-        }
-        if claims.schema == 2 && (claims.customer.is_some() || claims.machine_source.is_some()) {
-            return Err("许可证内容不符合当前版本".into());
-        }
-        if claims.machine_code != machine.code
-            || (claims.schema == 1 && claims.machine_source.as_deref() != Some(machine.source))
-        {
+        if claims.machine_code != self.machine().map_err(str::to_string)? {
             return Err("许可证不属于本机；更换主板/机器后需重新申请授权".into());
         }
         if claims.issued_at > i64::MAX as u64
@@ -261,13 +242,6 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
 pub fn license_path() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("无法读取程序路径：{e}"))?;
     Ok(exe.with_file_name(LICENSE_FILENAME))
-}
-
-pub fn user_data_dir() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
-        .join(PRODUCT_ID)
 }
 
 pub fn require(state: &mut ViewerState) -> bool {

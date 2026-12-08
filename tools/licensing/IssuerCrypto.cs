@@ -31,21 +31,6 @@ public static class IssuerCrypto
         }
     }
 
-    public static RSA OpenLegacy(string encryptedPem, string password)
-    {
-        RSA rsa = RSA.Create();
-        try
-        {
-            rsa.ImportFromEncryptedPem(encryptedPem, password);
-            return Validate(rsa);
-        }
-        catch
-        {
-            rsa.Dispose();
-            throw;
-        }
-    }
-
     public static string PublicKeyId(string publicPem)
     {
         using (RSA rsa = RSA.Create())

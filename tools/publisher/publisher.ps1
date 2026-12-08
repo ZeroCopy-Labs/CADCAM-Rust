@@ -1,17 +1,11 @@
 #Requires -Version 7.2
 [CmdletBinding()]
-param([string]$MigrateIssuer)
+param()
 
 $ErrorActionPreference = 'Stop'
 Add-Type -Path (Join-Path $PSScriptRoot '..\licensing\IssuerCrypto.cs')
 . (Join-Path $PSScriptRoot 'operations.ps1')
 $script:projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
-if ($MigrateIssuer) {
-    Import-LegacyIssuer $MigrateIssuer
-    Write-Host '原签发身份已迁移至当前 Windows 用户，原公钥继续使用。'
-    return
-}
-
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
