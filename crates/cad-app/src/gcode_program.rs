@@ -17,6 +17,7 @@ pub enum BlockKind {
     ColorFooter,
     Movement,
     Plane,
+    Feed,
 }
 
 impl BlockKind {
@@ -34,6 +35,7 @@ impl BlockKind {
             Self::ColorFooter => "颜色后置",
             Self::Movement => "生成运动",
             Self::Plane => "圆弧平面",
+            Self::Feed => "进给切换",
         }
     }
 }
@@ -98,6 +100,14 @@ impl Program {
     }
 }
 
+struct RotaryFeed {
+    a: f64,
+    rotary: f64,
+    // User F words update both values. Automatic overrides only update active.
+    normal: f64,
+    active: f64,
+}
+
 pub struct Builder {
     pub program: Program,
     pub origin: Origin,
@@ -106,6 +116,7 @@ pub struct Builder {
     last_pose: Option<MachinePose>,
     last_step: Option<usize>,
     modal_known: bool,
+    feed: Option<RotaryFeed>,
 }
 
 impl Builder {
@@ -131,6 +142,7 @@ impl Builder {
             last_pose: None,
             last_step: None,
             modal_known: true,
+            feed: None,
         }
     }
 
@@ -141,6 +153,43 @@ impl Builder {
     pub fn block(&mut self, block: &str) {
         for line in block.lines().map(str::trim).filter(|l| !l.is_empty()) {
             self.custom_line(line);
+        }
+    }
+
+    pub fn file_header(&mut self, profile: &crate::gcode::GCodeProfile) {
+        self.block(&profile.header);
+        let header_feed = profile.header_feed();
+        let global = header_feed.unwrap_or(profile.global_feed);
+        if header_feed.is_none() && global > 0.0 {
+            self.emit_feed(global);
+        }
+        if profile.a_feed_enabled {
+            self.feed = Some(RotaryFeed {
+                a: last_word(&profile.header, 'A').unwrap_or_else(|| {
+                    if profile.use_initial_position {
+                        round(profile.initial_a, self.decimals)
+                    } else {
+                        0.0
+                    }
+                }),
+                rotary: round(profile.rotary_feed(), 9),
+                normal: global,
+                active: global,
+            });
+        }
+    }
+
+    fn emit_feed(&mut self, value: f64) {
+        self.set_block(BlockKind::Feed);
+        self.append(&format!("F{value}"), LineKind::NonMotion, None);
+    }
+
+    pub fn switch_feed(&mut self, rotating: bool) {
+        let Some(feed) = &mut self.feed else { return };
+        let target = if rotating { feed.rotary } else { feed.normal };
+        if feed.active != target {
+            feed.active = target;
+            self.emit_feed(target);
         }
     }
 
@@ -159,7 +208,20 @@ impl Builder {
     }
 
     fn custom_line(&mut self, text: &str) {
-        match classify(text) {
+        let parsed = words(text);
+        if let (Some(feed), Some(words)) = (&mut self.feed, &parsed) {
+            for &(letter, value) in words {
+                match letter {
+                    'F' if value > 0.0 => {
+                        feed.normal = value;
+                        feed.active = value;
+                    }
+                    'A' => feed.a = value,
+                    _ => {}
+                }
+            }
+        }
+        match parsed.map(classify).unwrap_or(Custom::UnknownMode) {
             Custom::NonMotion => self.append(text, LineKind::NonMotion, None),
             unknown => {
                 self.last_pose = None;
@@ -185,6 +247,18 @@ impl Builder {
         standard: bool,
         arc_start: Option<MachinePose>,
     ) {
+        let mut to = round_pose(pose, self.decimals);
+        if let Some(feed) = self.feed.as_mut().filter(|_| standard) {
+            // Compare printed angles after subdivision. G02/G03 omit A;
+            // G00 changes the reference angle without changing the feed.
+            let rotating = !matches!(kind, MachineMoveKind::Arc { .. }) && to.a != feed.a;
+            if rotating {
+                feed.a = to.a;
+            }
+            if kind != MachineMoveKind::Rapid {
+                self.switch_feed(rotating);
+            }
+        }
         self.set_block(BlockKind::Movement);
         if !standard || text.contains(['\r', '\n']) {
             for line in text.lines() {
@@ -195,7 +269,6 @@ impl Builder {
             self.last_step = None;
             self.append(&text, LineKind::Uninterpreted, None);
         } else {
-            let mut to = round_pose(pose, self.decimals);
             let kind = match kind {
                 MachineMoveKind::Arc {
                     center,
@@ -265,8 +338,17 @@ enum Custom {
     UnknownMode,
 }
 
-/// Only a small explicit whitelist is considered non-positional. Unknown modes stay unknown.
-fn classify(text: &str) -> Custom {
+pub fn last_word(block: &str, letter: char) -> Option<f64> {
+    block.lines().rev().find_map(|line| {
+        words(line)?
+            .into_iter()
+            .rev()
+            .find(|(key, _)| *key == letter)
+            .map(|(_, value)| value)
+    })
+}
+
+fn words(text: &str) -> Option<Vec<(char, f64)>> {
     let mut code = String::new();
     let mut comment = false;
     for c in text.chars() {
@@ -286,17 +368,17 @@ fn classify(text: &str) -> Custom {
         }
     }
     if comment {
-        return Custom::UnknownMode;
+        return None;
     }
     if code.is_empty() || code == "%" {
-        return Custom::NonMotion;
+        return Some(Vec::new());
     }
     let mut words = Vec::new();
     let bytes = code.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if !bytes[i].is_ascii_alphabetic() {
-            return Custom::UnknownMode;
+            return None;
         }
         let letter = bytes[i] as char;
         let start = i + 1;
@@ -304,14 +386,17 @@ fn classify(text: &str) -> Custom {
         while i < bytes.len() && !bytes[i].is_ascii_alphabetic() {
             i += 1;
         }
-        let Ok(number) = code[start..i].parse::<f64>() else {
-            return Custom::UnknownMode;
-        };
+        let number = code[start..i].parse::<f64>().ok()?;
         if !number.is_finite() {
-            return Custom::UnknownMode;
+            return None;
         }
         words.push((letter, number));
     }
+    Some(words)
+}
+
+/// Only a small explicit whitelist is considered non-positional. Unknown modes stay unknown.
+fn classify(words: Vec<(char, f64)>) -> Custom {
     let mut motion = false;
     for (letter, value) in words {
         let safe = match letter {

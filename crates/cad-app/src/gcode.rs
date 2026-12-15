@@ -34,6 +34,9 @@ pub struct GCodeProfile {
     pub unit_end: String,
     pub rapid: String,
     pub cutting: String,
+    pub global_feed: f64,
+    pub a_feed_enabled: bool,
+    pub a_feed_percent: f64,
     pub decimals: usize,
     pub line_ending: String,
     pub overcut: f64,
@@ -84,6 +87,9 @@ impl Default for GCodeProfile {
             unit_end: "M05".to_string(),
             rapid: "G00".to_string(),
             cutting: "G01".to_string(),
+            global_feed: 0.0,
+            a_feed_enabled: false,
+            a_feed_percent: 100.0,
             decimals: 3,
             line_ending: "crlf".to_string(),
             overcut: 0.0,
@@ -117,6 +123,7 @@ impl GCodeProfile {
         if let Some(error) = self
             .wall_validation_error()
             .or_else(|| self.a_validation_error())
+            .or_else(|| self.feed_validation_error())
             .or_else(|| self.transfer.validation_error())
             .or_else(|| self.fly.validation_error())
             .or_else(|| self.support.validation_error())
@@ -165,6 +172,33 @@ impl GCodeProfile {
 
     fn standard_cutting(&self) -> bool {
         matches!(self.cutting.trim().to_ascii_uppercase().as_str(), "G1" | "G01")
+    }
+
+    pub fn header_feed(&self) -> Option<f64> {
+        crate::gcode_program::last_word(&self.header, 'F')
+    }
+
+    pub fn rotary_feed(&self) -> f64 {
+        self.header_feed().unwrap_or(self.global_feed) * (self.a_feed_percent / 100.0)
+    }
+
+    fn feed_validation_error(&self) -> Option<&'static str> {
+        if !self.global_feed.is_finite() || self.global_feed < 0.0 {
+            return Some("全局速度必须是有限非负值，0 表示不另设速度");
+        }
+        if !self.a_feed_percent.is_finite() || self.a_feed_percent <= 0.0 {
+            return Some("A 轴速度比例必须是有限正数");
+        }
+        if self.a_feed_enabled {
+            if !self.standard_cutting() {
+                return Some("A 轴速度比例需要切削代码为 G01 或 G1，请将速度写在文件头或规则中");
+            }
+            let feed = self.rotary_feed();
+            if !feed.is_finite() || feed <= 0.0 || format_number(feed, 9) == "0" {
+                return Some("请设置正的全局速度或文件头 F 值，并确保 A 轴比例换算结果有效");
+            }
+        }
+        None
     }
 
     pub fn smoothing_validation_error(&self) -> Option<&'static str> {
@@ -285,7 +319,7 @@ pub fn render_gcode(
     section: Option<&TubeSection>,
 ) -> crate::gcode_program::Program {
     use crate::gcode_program::{BlockKind, Builder};
-    if trajectory.error.is_some() {
+    if trajectory.error.is_some() || profile.feed_validation_error().is_some() {
         return Default::default();
     }
     let support = if profile.support.enabled {
@@ -302,7 +336,7 @@ pub fn render_gcode(
         profile.line_ending.eq_ignore_ascii_case("lf"),
         profile.decimals,
     );
-    lines.block(&profile.header);
+    lines.file_header(profile);
     let mut previous_pose: Option<MachinePose> = None;
     for (index, range) in trajectory.unit_ranges.iter().enumerate() {
         let start = range.start.min(trajectory.moves.len());
@@ -349,6 +383,7 @@ pub fn render_gcode(
 
     lines.origin.range = None;
     lines.origin.movement = None;
+    lines.switch_feed(false);
     lines.set_block(BlockKind::FileFooter);
     lines.block(&profile.footer);
     lines.program
@@ -363,6 +398,9 @@ pub fn validate_trajectory(trajectory: &MachineTrajectory, profile: &GCodeProfil
         issues.push(error.clone());
     }
     if let Some(error) = profile.a_validation_error() {
+        issues.push(error.to_string());
+    }
+    if let Some(error) = profile.feed_validation_error() {
         issues.push(error.to_string());
     }
     if let Some(error) = profile.smoothing_validation_error() {

@@ -6,8 +6,15 @@ description = "Bevy + wgpu viewer for the CAD core"
 
 [dependencies]
 cad-core = { path = "../cad-core" }
-bevy = { version = "0.20.0", default-features = false, features = ["2d", "3d", "tonemapping_luts"] }
-bevy_egui = "0.43.1"
+# The canvas uses 3D gizmos and a mesh toolhead. Camera2d only hosts egui.
+bevy = { version = "0.20.0", default-features = false, features = [
+    "std", "async_executor", "multi_threaded", "bevy_log",
+    "bevy_winit", "keyboard", "mouse", "touch", "x11", "wayland",
+    "bevy_pbr", "bevy_gizmos_render", "tonemapping_luts", "zstd_rust",
+] }
+bevy_egui = { version = "0.43.1", default-features = false, features = [
+    "render", "manage_clipboard", "default_fonts", "open_url",
+] }
 image = { version = "0.25.10", default-features = false, features = ["ico"] }
 rfd = "0.17.2"
 serde = { version = "1", features = ["derive"] }

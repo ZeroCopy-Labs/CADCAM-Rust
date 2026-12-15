@@ -11,6 +11,7 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use bevy::{
     gizmos::config::{GizmoConfigStore, GizmoLineStyle},
@@ -308,9 +309,7 @@ struct UiState {
     pointer_over_ui: bool,
 }
 
-fn main() {
-    let product = branding::Branding::load();
-    let initial_path = env::args().nth(1).unwrap_or_default();
+fn load_viewer_state() -> ViewerState {
     let gcode_path = gcode_config_path();
     let (profile, config_message) = gcode::GCodeProfile::load_or_create(&gcode_path);
     let mut state = ViewerState {
@@ -327,7 +326,6 @@ fn main() {
     if let Some(message) = config_message {
         push_message(&mut state, message);
     }
-    if !product.message.is_empty() { push_message(&mut state, product.message.clone()); }
     match cam_workspace::DisplaySettings::load() {
         Ok(display) => state.cam_workspace.display = display,
         Err(error) => push_message(&mut state, error),
@@ -351,15 +349,37 @@ fn main() {
             "发现图纸恢复快照，可通过“文件 → 恢复图纸快照…”打开",
         );
     }
-    if !initial_path.trim().is_empty() {
-        open_drawing(&mut state, &initial_path);
-    }
-    let window_title = product.info.name.clone();
+    state
+}
 
-    App::new()
-        .insert_resource(ClearColor(BACKGROUND))
+fn main() {
+    let started = Instant::now();
+    // Only prepare local data here. Window creation and GPU setup stay on the main thread.
+    let startup = std::thread::spawn(|| {
+        let load = Instant::now();
+        let mut state = load_viewer_state();
+        state.performance.record_startup("配置与授权", load.elapsed());
+        let fonts = Instant::now();
+        let mut context = bevy_egui::EguiContext::default();
+        context.get_mut().set_theme(egui::Theme::Dark);
+        install_cjk_font(context.get_mut());
+        state.performance.record_startup("界面与字体准备", fonts.elapsed());
+        (state, context)
+    });
+    let product = branding::Branding::load();
+    let branding_time = started.elapsed();
+    let plugins = Instant::now();
+    let mut app = App::new();
+
+    app.insert_resource(ClearColor(BACKGROUND))
         .add_plugins(
             DefaultPlugins
+                // Only the unlit CAM toolhead uses a mesh. CAD geometry uses gizmos.
+                .set(bevy::pbr::PbrPlugin {
+                    use_gpu_instance_buffer_builder: false,
+                    add_default_deferred_lighting_plugin: false,
+                    ..default()
+                })
                 .set(LogPlugin {
                     level: Level::WARN,
                     ..default()
@@ -367,7 +387,7 @@ fn main() {
                 .set(WindowPlugin {
                     close_when_requested: false,
                     primary_window: Some(Window {
-                        title: window_title,
+                        title: product.info.name.clone(),
                         resolution: (1280, 800).into(),
                         window_theme: Some(WindowTheme::Dark),
                         ..default()
@@ -375,8 +395,19 @@ fn main() {
                     ..default()
                 }),
         )
-        .add_plugins(EguiPlugin::default())
-        .insert_resource(state)
+        .add_plugins(EguiPlugin::default());
+
+    let plugin_time = plugins.elapsed();
+    let (mut state, context) = startup.join().expect("prepare CAD workspace");
+    state.performance.record_startup("启动至发行资料就绪", branding_time);
+    state.performance.record_startup("引擎与图形插件", plugin_time);
+    state.performance.track_first_frame(&mut app, started);
+    if !product.message.is_empty() { push_message(&mut state, product.message.clone()); }
+    if let Some(path) = env::args().nth(1).filter(|path| !path.trim().is_empty()) {
+        open_drawing(&mut state, &path);
+    }
+    let cameras = (move || context.clone()).pipe(setup_camera);
+    app.insert_resource(state)
         .insert_resource(product)
         .insert_resource(CameraRig::default())
         .insert_resource(SelectionState::default())
@@ -387,7 +418,7 @@ fn main() {
         .init_gizmo_group::<CamRapidGizmos>()
         .init_gizmo_group::<MajorGridGizmos>()
         .init_gizmo_group::<MinorGridGizmos>()
-        .add_systems(Startup, (setup_camera, configure_gizmos, cam_toolhead::setup))
+        .add_systems(Startup, (cameras, configure_gizmos, cam_toolhead::setup))
         .add_systems(Update, app_ui::install_window_icon)
         .add_systems(
             Update,
@@ -414,7 +445,11 @@ fn main() {
         .run();
 }
 
-fn setup_camera(mut commands: Commands, mut egui_settings: ResMut<bevy_egui::EguiGlobalSettings>) {
+fn setup_camera(
+    In(context): In<bevy_egui::EguiContext>,
+    mut commands: Commands,
+    mut egui_settings: ResMut<bevy_egui::EguiGlobalSettings>,
+) {
     egui_settings.auto_create_primary_context = false;
     commands.spawn((
         Camera3d::default(),
@@ -429,6 +464,7 @@ fn setup_camera(mut commands: Commands, mut egui_settings: ResMut<bevy_egui::Egu
     // The GUI keeps a full-window viewport while the world camera follows the free canvas.
     commands.spawn((
         bevy_egui::PrimaryEguiContext,
+        context,
         Camera2d,
         bevy::camera::visibility::RenderLayers::none(),
         Camera {
@@ -2301,7 +2337,6 @@ fn drawing_ui(
     mut selection: ResMut<SelectionState>,
     mut space: ResMut<SpaceState>,
     view_camera: Single<(&Camera, &GlobalTransform), With<MainCamera>>,
-    mut fonts_loaded: Local<bool>,
     mut product: ResMut<branding::Branding>,
     mut main_window: Single<&mut Window, With<PrimaryWindow>>,
     mut ui_state: ResMut<UiState>,
@@ -2316,9 +2351,6 @@ fn drawing_ui(
     let drafting_menu_was_open = state.cad_workspace.drafting_menu_open;
     let cam_display_menu_was_open = state.cam_workspace.menu_open;
     let pointer_was_over_ui = ui_state.pointer_over_ui;
-    install_cjk_font(context, &mut fonts_loaded);
-    context.set_visuals(egui::Visuals::dark());
-    state.app_ui.prepare(context);
     let help_was_open = state.app_ui.open;
     if (!state.license.allowed() || (!state.gcode_settings_open
         && !state.file_ui.report_open
@@ -4388,12 +4420,7 @@ fn point_in_polygon(point: egui::Pos2, polygon: &[egui::Pos2]) -> bool {
 }
 
 /// Install a Windows CJK font so the Chinese menu text is not rendered as boxes.
-fn install_cjk_font(context: &egui::Context, loaded: &mut bool) {
-    if *loaded {
-        return;
-    }
-    *loaded = true;
-
+fn install_cjk_font(context: &egui::Context) {
     let candidates = [r"C:\Windows\Fonts\simhei.ttf", r"C:\Windows\Fonts\msyh.ttc"];
     let Some(bytes) = candidates.iter().find_map(|path| fs::read(path).ok()) else {
         return;
@@ -4436,7 +4463,7 @@ fn gcode_settings_ui(context: &egui::Context, state: &mut ViewerState) {
         "加工规划",
     ];
     let hints = [
-        "设置程序头尾、加工指令和输出格式",
+        "设置程序头尾、全局速度、A 轴速度比例、加工指令和输出格式",
         "按图元类型设置头尾代码；类型头最先输出，类型尾最后输出",
         "按图元颜色设置头尾代码；颜色头在图层头之后，颜色尾在图层尾之前",
         "按所属图层设置头尾代码；执行顺序位于类型规则与颜色规则之间",
@@ -4716,6 +4743,34 @@ fn gcode_file_tab(ui: &mut egui::Ui, profile: &mut gcode::GCodeProfile) {
                             ui.text_edit_singleline(value).on_hover_text(hint);
                             ui.end_row();
                         }
+                        let feed_hint = "优先读取文件头最后一个 F 数值。文件头没有 F 时，在这里设置，0 表示不自动输出。";
+                        ui.label("全局速度").on_hover_text(feed_hint);
+                        if let Some(feed) = profile.header_feed() {
+                            ui.horizontal(|ui| {
+                                ui.strong(format!("F{feed}"));
+                                ui.label("来自文件头，请在右侧修改").on_hover_text(feed_hint);
+                            });
+                        } else {
+                            ui.add(egui::DragValue::new(&mut profile.global_feed)
+                                .prefix("F").range(0.0..=f64::MAX).speed(10.0).max_decimals(9))
+                                .on_hover_text(feed_hint);
+                        }
+                        ui.end_row();
+                        let hint = "仅在切削或飞扫 G01 的 A 角变化时切换进给，基准为全局速度。G00 不变。";
+                        ui.checkbox(&mut profile.a_feed_enabled, "A 轴速度比例").on_hover_text(hint);
+                        ui.add_enabled_ui(profile.a_feed_enabled, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::DragValue::new(&mut profile.a_feed_percent)
+                                    .suffix(" %").speed(0.5).max_decimals(4)).on_hover_text(hint);
+                                let feed = profile.rotary_feed();
+                                if feed.is_finite() && feed > 0.0 {
+                                    ui.label(format!("旋转 G01 → F{}", gcode::format_number(feed, 9)));
+                                } else {
+                                    ui.label("请设置有效速度");
+                                }
+                            });
+                        });
+                        ui.end_row();
                         ui.label("小数位")
                             .on_hover_text("输出坐标的小数位数，范围为 0–9");
                         ui.add(egui::DragValue::new(&mut profile.decimals).range(0..=9));
@@ -4832,7 +4887,7 @@ fn gcode_safety_tab(ui: &mut egui::Ui, state: &mut ViewerState) {
                             "仅通用往返飞扫：切向连接在工件坐标中的离散弦差，单位 mm；矩形使用直连",
                         );
                     });
-                ui.small("孔间关光，以切削运动代码输出离散线段；开关光复用单元开始/结束。实际连续运动取决于控制器和所配指令，进给由自定义代码设置。配置过切时沿用普通加工。");
+                ui.small("孔间关光，以切削运动代码输出离散线段；开关光复用单元开始/结束。飞扫 G01 同样使用文件级 A 轴速度比例。配置过切时沿用普通加工。");
                 ui.separator();
                 ui.checkbox(&mut profile.use_initial_position, "启用初始机床位置")
                     .on_hover_text("从下方配置的机床位置经安全净空进入第一个加工单元");

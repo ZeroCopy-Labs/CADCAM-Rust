@@ -16,7 +16,7 @@ pub struct Controls {
 }
 
 impl Controls {
-    pub fn prepare(&mut self, ctx: &egui::Context) {
+    fn prepare(&mut self, ctx: &egui::Context) {
         if !self.icon_loaded {
             if let Ok(icon) = image::load_from_memory_with_format(
                 include_bytes!("../../../resource/G.ico"),
@@ -62,6 +62,7 @@ impl Controls {
         if !self.open {
             return;
         }
+        self.prepare(ctx);
         let viewport = ctx.viewport_rect();
         let size = (viewport.size() - egui::vec2(48.0, 48.0))
             .max(egui::vec2(160.0, 180.0))
@@ -121,7 +122,7 @@ fn quick_start(ui: &mut egui::Ui) {
         ("1  打开或新建", "文件菜单打开 DXF/DWG 或 .cadcam 项目；Ctrl+N 新建图纸。"),
         ("2  CAD 编辑", "使用默认功能区绘图、修改及设置图层。选择后可点击夹点，拾取新位置再点击确认，也可输入坐标。"),
         ("3  CAM 规划", "切换到 CAM，检查管材截面、左右断面、加工单元及顺序。一个成品段按左端面、各区位、右端面加工。"),
-        ("4  设置工艺", "打开顶部“G代码配置”，设置程序头尾、安全高度、旋转策略、修正及飞扫。速度指令由工艺头尾自行配置。"),
+        ("4  设置工艺", "打开顶部“G代码配置”，设置程序头尾、安全高度、旋转策略、修正及飞扫。文件级可设置全局速度和 A 轴速度比例，文件头中的 F 优先。"),
         ("5  检查刀路", "在 CAM 显示列表选择轮廓、路径、箭头和编号，使用 G-code 侧栏与底部定位条逐行查看。"),
         ("6  保存与导出", "保存 DXF 保留图纸；保存 .cadcam 项目保留加工安排。通过“导出 G 代码”或“校验并导出”输出 NC 文件。"),
     ] {
