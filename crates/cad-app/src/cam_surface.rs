@@ -34,6 +34,31 @@ fn near(previous: f64, angle: f64) -> f64 {
     previous + (angle - previous + 180.0).rem_euclid(360.0) - 180.0
 }
 
+// An interrupted end can remain an ordinary unit. Require a single direction
+// around the tube and contact with both adjacent faces, unlike a hole or slot.
+fn crosses_corner(path: &[[f64; 3]], section: &TubeSection) -> bool {
+    let mut on_y = false;
+    let mut on_z = false;
+    let mut previous = None;
+    let mut direction = 0.0;
+    for p in path {
+        let (y, z) = (p[1] - section.center_y, p[2] - section.center_z);
+        on_y |= (y.abs() - section.half_y()).abs() <= SURFACE_TOLERANCE;
+        on_z |= (z.abs() - section.half_z()).abs() <= SURFACE_TOLERANCE;
+        if let Some((py, pz)) = previous {
+            let cross: f64 = py * z - pz * y;
+            if cross.abs() > 1e-9 {
+                if direction * cross < 0.0 {
+                    return false;
+                }
+                direction = cross.signum();
+            }
+        }
+        previous = Some((y, z));
+    }
+    on_y && on_z && direction != 0.0
+}
+
 impl Surface {
     pub fn new(analysis: &CamAnalysis, display: &DisplayData, cam: &CamModel) -> Self {
         let mut surface = Self {
@@ -45,7 +70,7 @@ impl Surface {
             return surface;
         };
         surface.half = [section.half_y(), section.half_z()];
-        // A complete end contour describes the same tube at every X; avoid scanning duplicate ends per point.
+        // Shared reference for holes and other paths which don't trace the tube perimeter.
         for face in &analysis.machining_sections {
             for id in &face.boundary_units {
                 if !cam.unit(*id).is_some_and(|u| u.closed) {
@@ -104,8 +129,15 @@ impl Surface {
         }
     }
 
-    fn add(&mut self, path: &[[f64; 3]], closed: bool, section: &TubeSection) {
+    // Consecutive samples can share YZ (axial motion, duplicate face seams).
+    // Keep their source indices so collapsing the projection never drops a move.
+    fn project(
+        path: &[[f64; 3]],
+        closed: bool,
+        section: &TubeSection,
+    ) -> (Vec<[f64; 2]>, Vec<usize>) {
         let mut points: Vec<[f64; 2]> = Vec::new();
+        let mut indices = Vec::with_capacity(path.len());
         for p in path {
             let p = [p[1] - section.center_y, p[2] - section.center_z];
             if points
@@ -114,15 +146,55 @@ impl Surface {
             {
                 points.push(p);
             }
+            indices.push(points.len() - 1);
         }
-        if points.len() > 1 && length(difference(points[0], *points.last().unwrap())) < 1e-9 {
+        if closed
+            && points.len() > 1
+            && length(difference(points[0], *points.last().unwrap())) <= 1e-9
+        {
             points.pop();
+            for index in indices.iter_mut().rev().take_while(|i| **i == points.len()) {
+                *index = 0;
+            }
         }
+        (points, indices)
+    }
+
+    fn add(&mut self, path: &[[f64; 3]], closed: bool, section: &TubeSection) {
+        let (points, _) = Self::project(path, closed, section);
         if points.len() < 2 {
             return;
         }
         let n = points.len();
-        let angles: Vec<_> = (0..n)
+        let angles = Self::contour_angles(&points, closed, section);
+        for i in 0..if closed { n } else { n - 1 } {
+            let j = (i + 1) % n;
+            let d = difference(points[j], points[i]);
+            let angles = if axis(d) {
+                let mut normal = [d[1], -d[0]];
+                if normal[0] * (points[i][0] + points[j][0])
+                    + normal[1] * (points[i][1] + points[j][1])
+                    < 0.0
+                {
+                    normal = normal.map(|v| -v);
+                }
+                [normal[0].atan2(normal[1]).to_degrees(); 2]
+            } else {
+                [angles[i], angles[j]]
+            };
+            self.segments.push(Segment {
+                a: points[i],
+                b: points[j],
+                angles,
+            });
+        }
+    }
+
+    /// A beam rotating about X has direction (0, sin A, cos A). Its dot
+    /// product with the 3D cutting tangent vanishes for the YZ normal.
+    fn contour_angles(points: &[[f64; 2]], closed: bool, section: &TubeSection) -> Vec<f64> {
+        let n = points.len();
+        (0..n)
             .map(|i| {
                 let before =
                     (i > 0 || closed).then(|| difference(points[i], points[(i + n - 1) % n]));
@@ -132,10 +204,9 @@ impl Surface {
                     // A true straight face fixes the junction tangent exactly. Do not snap nearby curve samples.
                     (Some(a), Some(b)) if axis(a) && !axis(b) => a,
                     (Some(a), Some(b)) if axis(b) && !axis(a) => b,
-                    (Some(a), Some(b)) => {
-                        let (a, b) = (unit(a), unit(b));
-                        [a[0] + b[0], a[1] + b[1]]
-                    }
+                    // Equal parameter steps on circles and ellipses make the
+                    // central difference parallel to the exact projected tangent.
+                    (Some(a), Some(b)) => [a[0] + b[0], a[1] + b[1]],
                     (None, Some(a)) if n > 2 => {
                         let b = difference(points[2], points[1]);
                         let ratio = length(a) / (length(a) + length(b));
@@ -176,28 +247,26 @@ impl Surface {
                 }
                 normal[0].atan2(normal[1]).to_degrees()
             })
-            .collect();
-        for i in 0..if closed { n } else { n - 1 } {
-            let j = (i + 1) % n;
-            let d = difference(points[j], points[i]);
-            let angles = if axis(d) {
-                let mut normal = [d[1], -d[0]];
-                if normal[0] * (points[i][0] + points[j][0])
-                    + normal[1] * (points[i][1] + points[j][1])
-                    < 0.0
-                {
-                    normal = normal.map(|v| -v);
-                }
-                [normal[0].atan2(normal[1]).to_degrees(); 2]
-            } else {
-                [angles[i], angles[j]]
-            };
-            self.segments.push(Segment {
-                a: points[i],
-                b: points[j],
-                angles,
-            });
+            .collect()
+    }
+
+    /// Use this cut's own samples before consulting a different end at another X.
+    /// Exclude overcut, fly connections and face holes from tangent estimation.
+    pub fn path_angles(
+        &self,
+        path: &[[f64; 3]],
+        closed: bool,
+        end_cut: bool,
+        section: &TubeSection,
+    ) -> Vec<f64> {
+        if path.len() >= 3 && (end_cut || crosses_corner(path, section)) {
+            let (points, indices) = Self::project(path, closed, section);
+            if points.len() >= 3 && points.windows(2).any(|p| !axis(difference(p[1], p[0]))) {
+                let angles = Self::contour_angles(&points, closed, section);
+                return indices.into_iter().map(|i| angles[i]).collect();
+            }
         }
+        path.iter().map(|&p| self.angle(p, section)).collect()
     }
 
     pub fn angle(&self, point: [f64; 3], section: &TubeSection) -> f64 {

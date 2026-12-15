@@ -419,12 +419,25 @@ pub fn build_trajectory(
                 }
             }
 
+            let angles = if operation.fly.is_none() {
+                surface.path_angles(
+                    &path[..source_point_count],
+                    closed,
+                    unit.machining_cut,
+                    section,
+                )
+            } else {
+                Vec::new()
+            };
             let mut poses = Vec::with_capacity(path.len());
             let mut previous_a = previous_end.map(|pose| pose.a).unwrap_or(0.0);
-            for point in &path {
-                let angle = wrap_angle_180(
-                    surface.angle(*point, section) + wrap_angle_180(config.a_offset_degrees),
-                );
+            for (i, point) in path.iter().enumerate() {
+                // The optional overcut and laser-off fly connections aren't contour samples.
+                let normal = angles
+                    .get(i)
+                    .copied()
+                    .unwrap_or_else(|| surface.angle(*point, section));
+                let angle = wrap_angle_180(normal + wrap_angle_180(config.a_offset_degrees));
                 let aligned = if poses.is_empty() {
                     if operation.gap_points > 0 {
                         unwrap_angle(previous_a, angle)
@@ -622,6 +635,7 @@ pub fn build_trajectory(
                         *pose,
                         kind,
                         section,
+                        height,
                         &mut interpolation_points,
                     ) {
                         return MachineTrajectory {
@@ -669,10 +683,9 @@ pub fn build_trajectory(
                 continue;
             }
             if let Some(mut reference) = analysis.section_path(face.unit_id, display, cam) {
-                for point in &mut reference {
-                    let angle = wrap_angle_180(
-                        surface.angle(*point, section) + wrap_angle_180(config.a_offset_degrees),
-                    );
+                let angles = surface.path_angles(&reference, true, true, section);
+                for (point, normal) in reference.iter_mut().zip(angles) {
+                    let angle = wrap_angle_180(normal + wrap_angle_180(config.a_offset_degrees));
                     let pose = pose_from_point(*point, center_y, center_z, angle);
                     match crate::cam_wall::end_cut_allowance(
                         section,
@@ -1336,10 +1349,12 @@ pub fn entry_candidates(
         None
     };
     let surface = crate::cam_surface::Surface::new(analysis, display, cam);
+    let closed = cam.unit(unit.unit_id)?.closed;
+    let angles = surface.path_angles(&path, closed, unit.machining_cut, section);
     path.into_iter()
-        .map(|p| {
-            let angle =
-                wrap_angle_180(surface.angle(p, section) + wrap_angle_180(config.a_offset_degrees));
+        .zip(angles)
+        .map(|(p, normal)| {
+            let angle = wrap_angle_180(normal + wrap_angle_180(config.a_offset_degrees));
             let mut pose = pose_from_point(p, section.center_y, section.center_z, angle);
             if let Some(slopes) = slopes {
                 pose.x += crate::cam_wall::end_cut_allowance(
@@ -1371,6 +1386,7 @@ fn append_rotary_cut(
     end: MachinePose,
     kind: MachineMoveKind,
     section: &TubeSection,
+    height: f64,
     extra: &mut usize,
 ) -> Result<(), String> {
     let angle = (end.a - start.a).to_radians().abs();
@@ -1379,8 +1395,10 @@ fn append_rotary_cut(
         return Ok(());
     }
     let center = Some([section.center_y, section.center_z]);
-    let a = crate::cam_view::workpiece([start.x, start.y, start.z], start.a, center);
-    let b = crate::cam_view::workpiece([end.x, end.y, end.z], end.a, center);
+    // Interpolate the contact path. A machine-Z offset rotates in workpiece
+    // coordinates, so interpolating offset endpoints would shorten the standoff.
+    let a = crate::cam_view::workpiece([start.x, start.y, start.z - height], start.a, center);
+    let b = crate::cam_view::workpiece([end.x, end.y, end.z - height], end.a, center);
     let radius = (a[1] - section.center_y)
         .hypot(a[2] - section.center_z)
         .max((b[1] - section.center_y).hypot(b[2] - section.center_z));
@@ -1403,15 +1421,14 @@ fn append_rotary_cut(
     for i in 1..count {
         let t = i as f64 / count as f64;
         let point = std::array::from_fn(|j| a[j] + t * (b[j] - a[j]));
-        moves.push(MachineMove {
-            kind,
-            pose: pose_from_point(
-                point,
-                section.center_y,
-                section.center_z,
-                start.a + t * (end.a - start.a),
-            ),
-        });
+        let mut pose = pose_from_point(
+            point,
+            section.center_y,
+            section.center_z,
+            start.a + t * (end.a - start.a),
+        );
+        pose.z += height;
+        moves.push(MachineMove { kind, pose });
     }
     moves.push(MachineMove { kind, pose: end });
     Ok(())
