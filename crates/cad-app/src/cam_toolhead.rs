@@ -1,40 +1,12 @@
-//! A translucent tool direction marker whose mesh origin is the machining point.
-use bevy::{
-    mesh::{ConeAnchor, ConeMeshBuilder},
-    prelude::*,
-};
+//! A wireframe tool direction marker whose origin is the machining point.
+use bevy::prelude::*;
 
-use crate::{cam_view::workpiece, SpaceMode, SpaceState, ViewerState};
+use crate::{cam_view::workpiece, SpaceMode, SpaceState, ToolheadGizmos, ViewerState};
 
-#[derive(Component)]
-pub struct Toolhead;
-
-pub fn setup(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-) {
-    commands.spawn((
-        Toolhead,
-        Mesh3d(meshes.add(ConeMeshBuilder::new(0.24, 1.0, 32).anchor(ConeAnchor::Tip))),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgba(1.0, 0.28, 0.16, 0.28),
-            alpha_mode: AlphaMode::Blend,
-            unlit: true,
-            cull_mode: None,
-            ..default()
-        })),
-        Visibility::Hidden,
-    ));
-}
-
-pub fn update(
-    state: Res<ViewerState>,
-    space: Res<SpaceState>,
-    marker: Single<(&mut Transform, &mut Visibility), With<Toolhead>>,
-) {
-    let (mut transform, mut visibility) = marker.into_inner();
-    *visibility = Visibility::Hidden;
+/// Draw the cone with gizmos. This avoids compiling the PBR mesh pipeline for
+/// a single translucent marker; the first pipeline load is the slowest part of
+/// startup on low-end integrated GPUs.
+pub fn update(state: Res<ViewerState>, space: Res<SpaceState>, mut gizmos: Gizmos<ToolheadGizmos>) {
     if !state.license.allowed()
         || space.mode != SpaceMode::Cam
         || !state.derived.trajectory_current()
@@ -63,10 +35,25 @@ pub fn update(
     if !tip.is_finite() || !height.is_finite() || height <= 0.0 {
         return;
     }
-    *transform = Transform {
-        translation: tip,
-        rotation: Quat::from_rotation_arc(Vec3::Y, forward),
-        scale: Vec3::splat(height),
+
+    let radius = height * 0.24;
+    let base = tip - forward * height;
+    let side = if forward.dot(Vec3::Y).abs() > 0.95 {
+        Vec3::X
+    } else {
+        forward.cross(Vec3::Y).normalize()
     };
-    *visibility = Visibility::Inherited;
+    let other = forward.cross(side).normalize();
+    let color = Color::srgba(1.0, 0.28, 0.16, 0.85);
+    const SEGMENTS: usize = 24;
+    let mut previous = base + side * radius;
+    for index in 1..=SEGMENTS {
+        let angle = index as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+        let next = base + radius * (side * angle.cos() + other * angle.sin());
+        gizmos.line(previous, next, color);
+        if index % 2 == 0 {
+            gizmos.line(tip, next, color);
+        }
+        previous = next;
+    }
 }

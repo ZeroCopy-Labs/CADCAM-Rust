@@ -32,6 +32,7 @@ impl Performance {
             Last,
             (move |mut state: ResMut<crate::ViewerState>| {
                 state.performance.record_startup("启动至首帧主逻辑结束", started.elapsed());
+                crate::startup_log::record("main: first frame logic complete");
             })
             .run_if(run_once),
         );
@@ -44,6 +45,8 @@ impl Performance {
             Render,
             (move || {
                 let _ = first_render.set(started.elapsed());
+                crate::startup_log::record("render: first frame submitted");
+                crate::graphics_backend::first_frame_submitted();
             })
             .after(RenderSystems::Render)
             .run_if(run_once),

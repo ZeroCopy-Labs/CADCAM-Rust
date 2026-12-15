@@ -206,10 +206,15 @@ $($product.name) $($app.version)
 $activation
 帮助按 F1 打开，技术支持：$($product.contact)
 需要 Windows x64、可用的显卡驱动及中文系统字体；GPU/驱动兼容性以实际机器验收为准。
+无法启动时双击“启动诊断.cmd”，把同目录的 startup.log 和 startup-launch.log 发给技术支持。若只生成一个文件，发送该文件即可。
+若首次启动在图形初始化阶段意外退出，下一次启动会自动改用 DX12 并记住该选择。也可双击“DX12兼容启动.cmd”立即重试，日志另存到 startup-dx12.log；成功后同样会记住 DX12。
 licenses/sources 保留依赖源码、版权与许可（包括 MPL 组件），不受本软件许可证限制。
 签发工具和私钥由发行方保管。逐行播放不代表实际机床运行时间。
 "@
     [IO.File]::WriteAllText((Join-Path $staging '开始使用.txt'), $instructions, [Text.UTF8Encoding]::new($false))
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'startup-diagnostics.cmd') -Destination (Join-Path $staging '启动诊断.cmd')
+    $diagnostics = [IO.File]::ReadAllText((Join-Path $staging '启动诊断.cmd'))
+    [IO.File]::WriteAllText((Join-Path $staging 'DX12兼容启动.cmd'), "@setlocal`r`n@set `"WGPU_BACKEND=dx12`"`r`n$diagnostics", [Text.Encoding]::ASCII)
     [IO.File]::WriteAllText((Join-Path $staging '启动程序.cmd'), "@echo off`r`ncd /d `"%~dp0`"`r`nstart `"`" `"%~dp0cad-app.exe`"`r`n", [Text.Encoding]::ASCII)
     Assert-Inputs $job
     $hashes = @(Get-ChildItem -LiteralPath $staging -File -Recurse | ForEach-Object {

@@ -71,11 +71,13 @@ mod cam_workspace;
 mod display;
 mod gcode;
 mod gcode_program;
+mod graphics_backend;
 mod product_info;
 mod license_key;
 mod license_machine;
 mod license_ui;
 mod licensing;
+mod startup_log;
 
 const BACKGROUND: Color = Color::srgb(0.035, 0.045, 0.060);
 const RECENT_LIMIT: usize = 10;
@@ -232,6 +234,9 @@ struct MajorGridGizmos;
 #[derive(Default, Reflect, GizmoConfigGroup)]
 struct MinorGridGizmos;
 
+#[derive(Default, Reflect, GizmoConfigGroup)]
+struct ToolheadGizmos;
+
 /// Current selection and in-progress rubber-band box.
 #[derive(Resource, Default)]
 struct SelectionState {
@@ -310,8 +315,10 @@ struct UiState {
 }
 
 fn load_viewer_state() -> ViewerState {
+    startup_log::record("worker: loading G-code profile");
     let gcode_path = gcode_config_path();
     let (profile, config_message) = gcode::GCodeProfile::load_or_create(&gcode_path);
+    startup_log::record("worker: workspace and license check");
     let mut state = ViewerState {
         recent: load_recent(),
         transfer_example: TransferExample {
@@ -324,11 +331,16 @@ fn load_viewer_state() -> ViewerState {
         ..Default::default()
     };
     if let Some(message) = config_message {
+        startup_log::record(format_args!("profile: {message}"));
         push_message(&mut state, message);
     }
+    startup_log::record(format_args!("license: {}", state.license.status()));
     match cam_workspace::DisplaySettings::load() {
         Ok(display) => state.cam_workspace.display = display,
-        Err(error) => push_message(&mut state, error),
+        Err(error) => {
+            startup_log::record(format_args!("CAM settings: {error}"));
+            push_message(&mut state, error);
+        }
     }
     push_message(&mut state, "使用“文件 → 打开文件”选择 DXF/DWG 图纸");
     push_message(
@@ -352,36 +364,58 @@ fn load_viewer_state() -> ViewerState {
     state
 }
 
-fn main() {
+fn main() -> AppExit {
     let started = Instant::now();
+    startup_log::init(started);
     // Only prepare local data here. Window creation and GPU setup stay on the main thread.
     let startup = std::thread::spawn(|| {
         let load = Instant::now();
         let mut state = load_viewer_state();
         state.performance.record_startup("配置与授权", load.elapsed());
+        startup_log::record("worker: preparing UI and fonts");
         let fonts = Instant::now();
         let mut context = bevy_egui::EguiContext::default();
         context.get_mut().set_theme(egui::Theme::Dark);
         install_cjk_font(context.get_mut());
         state.performance.record_startup("界面与字体准备", fonts.elapsed());
+        startup_log::record("worker: ready");
         (state, context)
     });
+    startup_log::record("main: loading branding");
     let product = branding::Branding::load();
+    if !product.message.is_empty() {
+        startup_log::record(format_args!("branding: {}", product.message));
+    }
     let branding_time = started.elapsed();
+    startup_log::record("main: initializing Bevy, window and graphics");
+    let render_settings = graphics_backend::prepare();
     let plugins = Instant::now();
     let mut app = App::new();
 
     app.insert_resource(ClearColor(BACKGROUND))
         .add_plugins(
             DefaultPlugins
-                // Only the unlit CAM toolhead uses a mesh. CAD geometry uses gizmos.
+                // PbrPlugin supplies the 3D gizmo render pipeline; the viewer submits
+                // only gizmos and egui. Unused PBR effects are disabled in graphics_backend.
                 .set(bevy::pbr::PbrPlugin {
                     use_gpu_instance_buffer_builder: false,
                     add_default_deferred_lighting_plugin: false,
                     ..default()
                 })
+                .add_before::<bevy::render::RenderPlugin>(startup_log::before_renderer)
+                .add_after::<bevy::render::RenderPlugin>(startup_log::after_renderer)
                 .set(LogPlugin {
                     level: Level::WARN,
+                    filter: format!(
+                        "{},bevy_winit::system=info,bevy_render::renderer=info,wgpu_hal=warn,wgpu_core=warn,\
+                         bevy_pbr::ssao=error,bevy_pbr::atmosphere=error,bevy_core_pipeline::oit=error",
+                        bevy::log::DEFAULT_FILTER.trim_end_matches(',')
+                    ),
+                    custom_layer: |_| Some(Box::new(startup_log::EngineLog)),
+                    ..default()
+                })
+                .set(bevy::render::RenderPlugin {
+                    render_creation: render_settings.into(),
                     ..default()
                 })
                 .set(WindowPlugin {
@@ -398,12 +432,14 @@ fn main() {
         .add_plugins(EguiPlugin::default());
 
     let plugin_time = plugins.elapsed();
+    startup_log::record("main: graphics plugins ready, joining worker");
     let (mut state, context) = startup.join().expect("prepare CAD workspace");
     state.performance.record_startup("启动至发行资料就绪", branding_time);
     state.performance.record_startup("引擎与图形插件", plugin_time);
     state.performance.track_first_frame(&mut app, started);
     if !product.message.is_empty() { push_message(&mut state, product.message.clone()); }
     if let Some(path) = env::args().nth(1).filter(|path| !path.trim().is_empty()) {
+        startup_log::record("main: opening command-line drawing");
         open_drawing(&mut state, &path);
     }
     let cameras = (move || context.clone()).pipe(setup_camera);
@@ -418,7 +454,8 @@ fn main() {
         .init_gizmo_group::<CamRapidGizmos>()
         .init_gizmo_group::<MajorGridGizmos>()
         .init_gizmo_group::<MinorGridGizmos>()
-        .add_systems(Startup, (cameras, configure_gizmos, cam_toolhead::setup))
+        .init_gizmo_group::<ToolheadGizmos>()
+        .add_systems(Startup, (cameras, configure_gizmos))
         .add_systems(Update, app_ui::install_window_icon)
         .add_systems(
             Update,
@@ -441,8 +478,15 @@ fn main() {
                 .before(bevy::camera::CameraUpdateSystems)
                 .before(bevy::transform::TransformSystems::Propagate),
         )
-        .add_systems(EguiPrimaryContextPass, drawing_ui)
-        .run();
+        .add_systems(EguiPrimaryContextPass, drawing_ui);
+    app.add_systems(PreStartup, graphics_backend::initialized);
+    startup_log::record("main: starting event loop");
+    let exit = app.run();
+    if exit == AppExit::Success {
+        graphics_backend::cleanup();
+    }
+    startup_log::record(format_args!("EXIT {exit:?}"));
+    exit
 }
 
 fn setup_camera(
@@ -450,6 +494,7 @@ fn setup_camera(
     mut commands: Commands,
     mut egui_settings: ResMut<bevy_egui::EguiGlobalSettings>,
 ) {
+    startup_log::record("main: setting up cameras");
     egui_settings.auto_create_primary_context = false;
     commands.spawn((
         Camera3d::default(),
@@ -495,6 +540,8 @@ fn configure_gizmos(mut store: ResMut<GizmoConfigStore>) {
     selected.line.width = 3.5;
     let (rapid, _) = store.config_mut::<CamRapidGizmos>();
     rapid.line.width = 1.0;
+    let (toolhead, _) = store.config_mut::<ToolheadGizmos>();
+    toolhead.line.width = 2.2;
 }
 
 fn push_message(state: &mut ViewerState, message: impl Into<String>) {
