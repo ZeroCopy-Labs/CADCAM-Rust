@@ -33,6 +33,11 @@ impl Controls {
         }
     }
 
+    pub fn icon(&mut self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
+        self.prepare(ctx);
+        self.product_icon.clone()
+    }
+
     pub fn menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("帮助", |ui| {
             for (tab, title) in [

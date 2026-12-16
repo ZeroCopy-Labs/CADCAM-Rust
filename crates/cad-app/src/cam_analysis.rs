@@ -15,7 +15,6 @@ const BOUNDARY_BINS: usize = 512;
 fn default_recognition_close_tolerance() -> f64 {
     0.01
 }
-const ENTRY_ANGLE_TOLERANCE: f64 = 0.5_f64.to_radians();
 
 /// The 16 circumferential zones of a square/rounded tube.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1899,49 +1898,22 @@ impl CamAnalysis {
     }
 
     fn refresh_plan_entries(&mut self, display: &DisplayData, cam: &CamModel) {
-        let first_section_id = self
-            .plan
-            .groups
-            .iter()
-            .flat_map(|g| &g.units)
-            .find(|u| u.machining_cut)
-            .map(|u| u.unit_id);
-        let last_section_id = self
-            .plan
-            .groups
-            .iter()
-            .flat_map(|g| &g.units)
-            .rfind(|u| u.machining_cut)
-            .map(|u| u.unit_id);
         let mut previous_end = None;
-        let mut previous_direction = None;
-        let mut previous_zone = None;
         let mut order = 1;
         for group in &mut self.plan.groups {
             if self.lazy_rotation {
                 previous_end = None;
-                previous_direction = None;
-                previous_zone = None;
             }
             for unit in &mut group.units {
                 unit.order = order;
                 order += 1;
                 let entry = if let Some(section) = &self.tube_section {
-                    if unit.machining_cut && cam.unit(unit.unit_id).is_some_and(|u|u.closed) {
-                        choose_section_entry(
-                            display,
-                            cam,
-                            section,
-                            unit,
-                            previous_end,
-                            previous_direction,
-                            previous_zone,
-                            self.machine_start,
-                            first_section_id == Some(unit.unit_id),
-                            last_section_id == Some(unit.unit_id),
-                        )
-                        .or_else(|| choose_unit_direction(display, cam, unit.unit_id, previous_end))
+                    let section_entry = if unit.machining_cut {
+                        choose_section_entry(display, cam, section, unit.unit_id, self.machine_start)
                     } else {
+                        None
+                    };
+                    section_entry.or_else(|| {
                         choose_unit_entry(
                             display,
                             cam,
@@ -1951,7 +1923,7 @@ impl CamAnalysis {
                             self.lazy_rotation,
                             self.rotation_direction,
                         )
-                    }
+                    })
                 } else {
                     choose_unit_direction(display, cam, unit.unit_id, previous_end)
                 };
@@ -1966,10 +1938,7 @@ impl CamAnalysis {
                     unit.start_point = start;
                     unit.end_point = end;
                     previous_end = Some(end);
-                    previous_direction =
-                        unit_exit_direction(display, cam, unit.unit_id, direction, start);
                 }
-                previous_zone = Some(unit.zone);
             }
         }
     }
@@ -2440,99 +2409,6 @@ pub fn oriented_unit_path_from(
     Some(path)
 }
 
-fn entry_score(
-    start: [f64; 3],
-    tangent_point: [f64; 3],
-    previous_end: Option<[f64; 3]>,
-    previous_direction: Option<[f64; 3]>,
-) -> Option<(f64, f64, f64)> {
-    let previous_end = previous_end?;
-    let approach = [
-        start[0] - previous_end[0],
-        start[1] - previous_end[1],
-        start[2] - previous_end[2],
-    ];
-    let tangent = [
-        tangent_point[0] - start[0],
-        tangent_point[1] - start[1],
-        tangent_point[2] - start[2],
-    ];
-    let approach_length = vector_length(approach);
-    let tangent_length = vector_length(tangent);
-    if approach_length <= 1.0e-9 || tangent_length <= 1.0e-9 {
-        return None;
-    }
-    let approach_cos =
-        (approach[0] * tangent[0] + approach[1] * tangent[1] + approach[2] * tangent[2])
-            / (approach_length * tangent_length);
-    let previous_angle = previous_direction
-        .map(|previous_direction| {
-            let length = vector_length(previous_direction);
-            if length <= 1.0e-9 {
-                return 0.0;
-            }
-            let cosine = (approach[0] * previous_direction[0]
-                + approach[1] * previous_direction[1]
-                + approach[2] * previous_direction[2])
-                / (approach_length * length);
-            cosine.clamp(-1.0, 1.0).acos()
-        })
-        .unwrap_or(0.0);
-    let distance = approach_length;
-    Some((
-        previous_angle,
-        approach_cos.clamp(-1.0, 1.0).acos(),
-        distance,
-    ))
-}
-
-fn entry_obtuse(previous_angle: f64, tangent_angle: f64) -> f64 {
-    let limit = std::f64::consts::FRAC_PI_2 + 1.0e-6;
-    if previous_angle > limit || tangent_angle > limit {
-        1.0
-    } else {
-        0.0
-    }
-}
-
-fn better_entry(
-    candidate: (f64, f64, f64, f64, f64),
-    current: Option<(f64, f64, f64, f64, f64)>,
-) -> bool {
-    let Some((
-        current_obtuse,
-        current_prev_angle,
-        current_tangent_angle,
-        current_a_change,
-        current_distance,
-    )) = current
-    else {
-        return true;
-    };
-    if candidate.0 < current_obtuse - 1.0e-9 {
-        return true;
-    }
-    if (candidate.0 - current_obtuse).abs() > 1.0e-9 {
-        return false;
-    }
-    if candidate.1 < current_prev_angle - ENTRY_ANGLE_TOLERANCE {
-        return true;
-    }
-    if (candidate.1 - current_prev_angle).abs() > ENTRY_ANGLE_TOLERANCE {
-        return false;
-    }
-    if candidate.2 < current_tangent_angle - ENTRY_ANGLE_TOLERANCE {
-        return true;
-    }
-    if (candidate.2 - current_tangent_angle).abs() > ENTRY_ANGLE_TOLERANCE {
-        return false;
-    }
-    if candidate.3 < current_a_change - 1.0e-9 {
-        return true;
-    }
-    (candidate.3 - current_a_change).abs() <= 1.0e-9 && candidate.4 < current_distance
-}
-
 fn zone_local_vertical(zone: TubeZone) -> [f64; 2] {
     // Local north is +Y after rotating this zone to its upward cutting pose.
     match zone {
@@ -2555,224 +2431,73 @@ fn zone_local_vertical(zone: TubeZone) -> [f64; 2] {
     }
 }
 
-fn zone_is_compatible(candidate: TubeZone, desired: TubeZone) -> bool {
-    if candidate == desired {
-        return true;
-    }
-    match desired {
-        TubeZone::TopFace => matches!(
-            candidate,
-            TubeZone::TopToTopRightBoundary
-                | TubeZone::TopLeftToTopBoundary
-                | TubeZone::TopLeftCorner
-                | TubeZone::TopRightCorner
-        ),
-        TubeZone::RightFace => matches!(
-            candidate,
-            TubeZone::TopRightToRightBoundary
-                | TubeZone::RightToBottomRightBoundary
-                | TubeZone::TopRightCorner
-                | TubeZone::BottomRightCorner
-        ),
-        TubeZone::BottomFace => matches!(
-            candidate,
-            TubeZone::BottomRightToBottomBoundary
-                | TubeZone::BottomToBottomLeftBoundary
-                | TubeZone::BottomRightCorner
-                | TubeZone::BottomLeftCorner
-        ),
-        TubeZone::LeftFace => matches!(
-            candidate,
-            TubeZone::BottomLeftToLeftBoundary
-                | TubeZone::LeftToTopLeftBoundary
-                | TubeZone::TopLeftCorner
-                | TubeZone::BottomLeftCorner
-        ),
-        _ => false,
-    }
-}
-
-fn on_zone_face_plane(zone: TubeZone, point: [f64; 3], section: &TubeSection) -> bool {
-    let tolerance = 0.05;
-    match zone {
-        TubeZone::TopFace => (point[2] - (section.center_z + section.half_z())).abs() <= tolerance,
-        TubeZone::BottomFace => {
-            (point[2] - (section.center_z - section.half_z())).abs() <= tolerance
-        }
-        TubeZone::LeftFace => (point[1] - (section.center_y - section.half_y())).abs() <= tolerance,
-        TubeZone::RightFace => {
-            (point[1] - (section.center_y + section.half_y())).abs() <= tolerance
-        }
-        _ => false,
-    }
-}
-
 fn choose_section_entry(
     display: &DisplayData,
     cam: &CamModel,
     section: &TubeSection,
-    unit: &PlanUnit,
-    previous_end: Option<[f64; 3]>,
-    previous_direction: Option<[f64; 3]>,
-    previous_zone: Option<TubeZone>,
+    unit_id: UnitId,
     machine_start: [f64; 3],
-    first_unit: bool,
-    last_unit: bool,
 ) -> Option<(UnitDirection, [f64; 3], [f64; 3])> {
-    let path = ordered_unit_points(display, cam, unit.unit_id)?;
-    if path.len() < 2 {
-        return None;
-    }
-    let closed = cam
-        .unit(unit.unit_id)
-        .map(|machining_unit| machining_unit.closed)
-        .unwrap_or(false);
-    let span = if closed {
-        path.len().saturating_sub(1)
-    } else {
-        path.len()
-    };
+    let path = ordered_unit_points(display, cam, unit_id)?;
+    let closed = cam.unit(unit_id)?.closed;
+    let span = path.len().saturating_sub(usize::from(closed));
     if span < 2 {
         return None;
     }
-    if first_unit {
-        // The first machining section starts on the tube top surface.
-        let collect = |predicate: &dyn Fn(usize) -> bool| -> Vec<usize> {
+    // A nearly closed contour can be recognized as an end face and still cut
+    // as an open path, so only its real endpoints are valid entries.
+    let candidates = (0..span).filter(|&i| closed || i == 0 || i == span - 1);
+    let nearest = |is_candidate: &dyn Fn([f64; 3]) -> bool| {
+        candidates
+            .clone()
+            .filter(|&i| is_candidate(path[i]))
+            .min_by(|&left, &right| {
+                distance3(path[left], machine_start)
+                    .total_cmp(&distance3(path[right], machine_start))
+            })
+    };
+    let top = section.center_z + section.half_z();
+    let top_half_width = section.half_y() - section.corner_radius();
+    let on_top = |point: [f64; 3]| {
+        (point[2] - top).abs() <= 0.05
+            && (point[1] - section.center_y).abs() <= top_half_width + JOIN_TOLERANCE
+    };
+    if !closed && on_top(path[0]) && on_top(path[span - 1]) {
+        // Both endpoints already satisfy the top-face rule.
+        return None;
+    }
+    let index = nearest(&on_top)
+        .or_else(|| nearest(&|point| section.zone_for_point(point) == Some(TubeZone::TopFace)))
+        .or_else(|| {
             if closed {
-                (0..span).filter(|index| predicate(*index)).collect()
+                (0..span).max_by(|&a, &b| path[a][2].total_cmp(&path[b][2]))
             } else {
-                [0usize, path.len() - 1]
-                    .into_iter()
-                    .filter(|index| predicate(*index))
-                    .collect()
+                None
             }
-        };
-        let mut candidate_indices =
-            collect(&|index| on_zone_face_plane(TubeZone::TopFace, path[index], section));
-        if candidate_indices.is_empty() {
-            candidate_indices = collect(&|index| {
-                section
-                    .zone_for_point(path[index])
-                    .map(|point_zone| zone_is_compatible(point_zone, TubeZone::TopFace))
-                    .unwrap_or(false)
-            });
-        }
-        let index = candidate_indices.into_iter().min_by(|left, right| {
-            distance3(path[*left], machine_start)
-                .partial_cmp(&distance3(path[*right], machine_start))
-                .unwrap_or(std::cmp::Ordering::Equal)
         })?;
-        let start = path[index];
-        let direction = if closed {
-            let forward = path[(index + 1) % span];
-            let reverse = path[(index + span - 1) % span];
-            if reverse[0] - start[0] > forward[0] - start[0] + 1.0e-9 {
-                UnitDirection::Reverse
-            } else {
-                UnitDirection::Forward
-            }
-        } else if index == 0 {
-            UnitDirection::Forward
-        } else {
+
+    let start = path[index];
+    let direction = if closed {
+        let forward = path[(index + 1) % span];
+        let reverse = path[(index + span - 1) % span];
+        if reverse[0] > forward[0] + 1.0e-9 {
             UnitDirection::Reverse
-        };
-        let end = if closed {
-            start
-        } else if direction == UnitDirection::Forward {
-            path[path.len() - 1]
         } else {
-            path[0]
-        };
-        return Some((direction, start, end));
-    }
-    if last_unit {
-        let previous_zone = previous_zone?;
-        let collect = |predicate: &dyn Fn(usize) -> bool| -> Vec<usize> {
-            if closed {
-                (0..span).filter(|index| predicate(*index)).collect()
-            } else {
-                [0usize, path.len() - 1]
-                    .into_iter()
-                    .filter(|index| predicate(*index))
-                    .collect()
-            }
-        };
-        let mut candidate_indices =
-            collect(&|index| on_zone_face_plane(previous_zone, path[index], section));
-        if candidate_indices.is_empty() {
-            candidate_indices =
-                collect(&|index| section.zone_for_point(path[index]) == Some(previous_zone));
+            UnitDirection::Forward
         }
-        if candidate_indices.is_empty() {
-            candidate_indices = collect(&|index| {
-                section
-                    .zone_for_point(path[index])
-                    .map(|point_zone| zone_is_compatible(point_zone, previous_zone))
-                    .unwrap_or(false)
-            });
-        }
-        let mut best: Option<(f64, f64, f64, f64, f64, UnitDirection, [f64; 3], [f64; 3])> = None;
-        for index in candidate_indices {
-            let start = path[index];
-            let directions: &[UnitDirection] = if closed {
-                &[UnitDirection::Forward, UnitDirection::Reverse]
-            } else if index == 0 {
-                &[UnitDirection::Forward]
-            } else {
-                &[UnitDirection::Reverse]
-            };
-            for direction in directions {
-                let tangent_point = if closed {
-                    match direction {
-                        UnitDirection::Forward => path[(index + 1) % span],
-                        UnitDirection::Reverse => path[(index + span - 1) % span],
-                    }
-                } else if index == 0 {
-                    path[1]
-                } else {
-                    path[path.len() - 2]
-                };
-                let Some((previous_angle, tangent_angle, distance)) =
-                    entry_score(start, tangent_point, previous_end, previous_direction)
-                else {
-                    continue;
-                };
-                let end = if closed {
-                    start
-                } else if *direction == UnitDirection::Forward {
-                    path[path.len() - 1]
-                } else {
-                    path[0]
-                };
-                let candidate = (
-                    entry_obtuse(previous_angle, tangent_angle),
-                    previous_angle,
-                    tangent_angle,
-                    0.0,
-                    distance,
-                    *direction,
-                    start,
-                    end,
-                );
-                if better_entry(
-                    (
-                        candidate.0,
-                        candidate.1,
-                        candidate.2,
-                        candidate.3,
-                        candidate.4,
-                    ),
-                    best.map(|current| (current.0, current.1, current.2, current.3, current.4)),
-                ) {
-                    best = Some(candidate);
-                }
-            }
-        }
-        if let Some((_, _, _, _, _, direction, start, end)) = best {
-            return Some((direction, start, end));
-        }
-    }
-    None
+    } else if index == 0 {
+        UnitDirection::Forward
+    } else {
+        UnitDirection::Reverse
+    };
+    let end = if closed {
+        start
+    } else if direction == UnitDirection::Forward {
+        path[span - 1]
+    } else {
+        path[0]
+    };
+    Some((direction, start, end))
 }
 
 fn choose_unit_entry(
@@ -2887,32 +2612,6 @@ fn choose_unit_entry(
         path[0]
     };
     Some((direction, start, end))
-}
-
-fn unit_exit_direction(
-    display: &DisplayData,
-    cam: &CamModel,
-    unit_id: UnitId,
-    direction: UnitDirection,
-    start_point: [f64; 3],
-) -> Option<[f64; 3]> {
-    let path = oriented_unit_path_from(display, cam, unit_id, direction, Some(start_point))?;
-    if path.len() < 2 {
-        return None;
-    }
-    let last = path[path.len() - 1];
-    let previous = path[path.len() - 2];
-    let vector = [
-        last[0] - previous[0],
-        last[1] - previous[1],
-        last[2] - previous[2],
-    ];
-    let length = vector_length(vector);
-    (length > 1.0e-9).then(|| [vector[0] / length, vector[1] / length, vector[2] / length])
-}
-
-fn vector_length(vector: [f64; 3]) -> f64 {
-    (vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2]).sqrt()
 }
 
 fn ordered_zones(direction: RotationDirection) -> Vec<TubeZone> {

@@ -16,7 +16,6 @@ use super::{cam, cam_analysis, display, push_message, remember_recent, ViewerSta
 #[derive(Default)]
 pub(super) struct FileState {
     pub report_open: bool,
-    pub coverage_acknowledged: bool,
     pub exit_requested: bool,
     report: Option<ImportReport>,
     report_name: String,
@@ -143,7 +142,6 @@ fn install_data(
                 .collect()
         })
         .unwrap_or_default();
-    state.file_ui.coverage_acknowledged = false;
     state.file_ui.report = drawing
         .as_ref()
         .map(|drawing| drawing.document().import_report.clone());
@@ -600,7 +598,13 @@ pub(super) fn import_report_ui(context: &egui::Context, state: &mut ViewerState)
             for warning in &report.warnings { ui.label(warning); }
             ui.label("报告保留本次打开时的统计；后续编辑不改写该报告。未转换对象不会进入当前加工模型，DXF 保留范围取决于解析库。");
         });
-        if report.has_omissions(){ui.separator();ui.colored_label(egui::Color32::LIGHT_RED,"存在未转换对象或解析恢复/截断记录，请核对加工范围。");ui.checkbox(&mut state.file_ui.coverage_acknowledged,"我已核对遗漏，允许仅导出当前已转换图元的加工代码");}
+        if report.has_omissions() {
+            ui.separator();
+            ui.colored_label(
+                egui::Color32::LIGHT_RED,
+                "存在未转换对象或解析恢复、截断记录。导出的 G 代码基于当前加工范围内已转换的图元。",
+            );
+        }
         ui.separator();
         close = ui.button("关闭").clicked();
     });

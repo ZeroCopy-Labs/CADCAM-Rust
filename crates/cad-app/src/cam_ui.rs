@@ -901,9 +901,12 @@ fn status(ui: &mut egui::Ui, state: &mut ViewerState, commands: &mut Vec<Command
         .drawing
         .as_ref()
         .is_some_and(|d| d.document().import_report.has_omissions())
-        && !state.file_ui.coverage_acknowledged
     {
-        if ui.button("核对导入加工范围…").clicked() {
+        if ui
+            .button("查看导入报告…")
+            .on_hover_text("图纸导入时有对象跳过或解析提示")
+            .clicked()
+        {
             state.file_ui.report_open = true;
         }
     }

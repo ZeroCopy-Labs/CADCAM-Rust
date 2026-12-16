@@ -2433,7 +2433,14 @@ fn drawing_ui(
         ui_state.pointer_over_ui = true;
         ui_state.canvas_rect = None;
         let has_drawing = state.drawing.is_some();
-        let (action, help) = license_ui::locked(context, &product.info, &mut state.license, has_drawing);
+        let icon = state.app_ui.icon(context);
+        let (action, help) = license_ui::locked(
+            context,
+            &product.info,
+            icon.as_ref(),
+            &mut state.license,
+            has_drawing,
+        );
         if help { state.app_ui.open = true; }
         match action {
             Some(license_ui::Action::SaveDrawing) => { cad_file::save_drawing(&mut state, true); }
@@ -5823,7 +5830,6 @@ fn refresh_edited_drawing(
         let start = std::time::Instant::now();
         state.display = display::build_display(doc);
         state.performance.record("编辑显示离散", start);
-        state.file_ui.coverage_acknowledged = false;
         if let Some(restored) = restored {
             state.analysis = restored.analysis;
             state.cam = restored.cam;
@@ -5958,30 +5964,10 @@ fn export_dxf_file(state: &mut ViewerState) {
     }
 }
 
-fn confirm_import_coverage(state: &mut ViewerState) -> bool {
-    if state
-        .drawing
-        .as_ref()
-        .is_some_and(|d| d.document().import_report.has_omissions())
-        && !state.file_ui.coverage_acknowledged
-    {
-        push_message(
-            state,
-            "导出暂停：请在“文件 → 导入报告”中核对遗漏对象并勾选确认加工范围",
-        );
-        return false;
-    }
-    true
-}
-
 fn export_gcode_file(state: &mut ViewerState) {
     if !licensing::require(state) {
         return;
     }
-    if !confirm_import_coverage(state) {
-        return;
-    }
-
     if !cad_jobs::ensure(state, cad_jobs::Follow::Export) {
         return;
     }
@@ -6027,9 +6013,6 @@ fn export_gcode_file(state: &mut ViewerState) {
 
 fn quick_export_gcode_file(state: &mut ViewerState) {
     if !licensing::require(state) {
-        return;
-    }
-    if !confirm_import_coverage(state) {
         return;
     }
     if !cad_jobs::ensure(state, cad_jobs::Follow::QuickExport) {
