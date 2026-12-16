@@ -286,10 +286,16 @@ impl Workspace {
         }
         if !self.display.arrows { return None; }
         self.corrected.paths.iter().filter_map(|path| {
-            let (start,tip)=arrow_points(path,frame,camera,transform,canvas)?;
-            let d=tip-start; let p=egui::pos2(cursor.x,cursor.y);
-            let t=((p-start).dot(d)/d.length_sq()).clamp(0.0,1.0);
-            let distance=(p-start-d*t).length_sq();
+            let arrow = arrow_marker(path, frame, camera, transform, canvas)?;
+            let p = egui::pos2(cursor.x, cursor.y);
+            let distance = match arrow.tip {
+                Some(tip) => {
+                    let d = tip - arrow.start;
+                    let t = ((p - arrow.start).dot(d) / d.length_sq()).clamp(0.0, 1.0);
+                    (p - arrow.start - d * t).length_sq()
+                }
+                None => (p - arrow.start).length_sq(),
+            };
             (distance<=100.0).then_some((distance,cam.unit_for_entity(path.entity_id)?))
         }).min_by(|a,b|a.0.total_cmp(&b.0)).map(|(_,id)|id)
     }
@@ -380,13 +386,14 @@ impl Workspace {
         };
         if self.display.arrows && self.reorder_outline.is_none() {
             for path in &self.corrected.paths {
-                if let Some((start,tip)) = arrow_points(path,frame,camera,transform,canvas) {
+                if let Some(arrow) = arrow_marker(path, frame, camera, transform, canvas) {
                     let red = egui::Color32::from_rgb(255,64,64);
-                    let direction = (tip-start).normalized();
+                    painter.circle_filled(arrow.start, 4.5, red);
+                    let Some(tip) = arrow.tip else { continue; };
+                    let direction = (tip - arrow.start).normalized();
                     let perpendicular = egui::vec2(-direction.y, direction.x);
                     let stroke = egui::Stroke::new(3.0, red);
-                    painter.circle_filled(start, 4.5, red);
-                    painter.line_segment([start, tip], stroke);
+                    painter.line_segment([arrow.start, tip], stroke);
                     for side in [-1.0, 1.0] {
                         painter.line_segment(
                             [tip, tip - direction * 10.5 + perpendicular * (6.75 * side)],
@@ -565,11 +572,39 @@ fn label(painter: &egui::Painter, p: egui::Pos2, text: &str, color: egui::Color3
     painter.galley(p, galley, color);
 }
 
-fn arrow_points(path:&DisplayPath, frame:crate::cad_view::ViewFrame, camera:&Camera,
-    transform:&GlobalTransform,canvas:egui::Rect) -> Option<(egui::Pos2,egui::Pos2)> {
-    let screen=|p|frame.project(camera,transform,p).map(|p|egui::pos2(p.x,p.y));
-    let start=screen(*path.points.first()?)?;
-    if !canvas.contains(start) {return None;}
-    let direction=path.points.iter().skip(1).filter_map(|p|screen(*p)).map(|p|p-start).find(|d|d.length()>2.0)?;
-    Some((start,start+direction.normalized()*27.0))
+fn arrow_marker(path:&DisplayPath, frame:crate::cad_view::ViewFrame, camera:&Camera,
+    transform:&GlobalTransform,canvas:egui::Rect) -> Option<ArrowMarker> {
+    let start_point = *path.points.first()?;
+    let screen = |p: [f64; 3]| frame.project(camera, transform, p).map(|p| egui::pos2(p.x, p.y));
+    let start = screen(start_point)?;
+    if !canvas.contains(start) { return None; }
+    // A screen-distance threshold made the arrow jump between samples while
+    // zooming or orbiting. Use the first non-zero 3D tangent instead: its
+    // projected direction is continuous and independent of zoom.
+    let tip = arrow_tangent(&path.points).and_then(|tangent| {
+        let step = frame.pixel_size.max(1e-12) * 20.0;
+        let ahead = std::array::from_fn(|i| start_point[i] + tangent[i] * step);
+        let ahead = screen(ahead)?;
+        let direction = ahead - start;
+        (direction.x.is_finite() && direction.y.is_finite() && direction.length_sq() > 1.0)
+            .then(|| start + direction.normalized() * 27.0)
+    });
+    Some(ArrowMarker { start, tip })
+}
+
+struct ArrowMarker {
+    start: egui::Pos2,
+    tip: Option<egui::Pos2>,
+}
+
+fn arrow_tangent(points: &[[f64; 3]]) -> Option<[f64; 3]> {
+    points.windows(2).find_map(|pair| {
+        let delta = [
+            pair[1][0] - pair[0][0],
+            pair[1][1] - pair[0][1],
+            pair[1][2] - pair[0][2],
+        ];
+        let length = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+        (length > 1e-9).then(|| [delta[0] / length, delta[1] / length, delta[2] / length])
+    })
 }

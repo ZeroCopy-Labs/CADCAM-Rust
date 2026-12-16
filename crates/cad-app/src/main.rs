@@ -465,6 +465,11 @@ fn main() -> AppExit {
                 orbit_camera,
                 fit_camera,
                 update_camera,
+                // The egui overlay passes run during PostUpdate, before Bevy's
+                // normal camera/transform propagation. Refresh the main camera's
+                // projection here so arrows and labels never lag one frame behind
+                // the 3D view while orbiting or zooming.
+                bevy::render::camera::camera_system,
                 selection_input,
                 draw_scene,
                 cad_file::maintain_recovery,
@@ -987,7 +992,7 @@ fn update_camera(
     mut state: ResMut<ViewerState>,
     rig: Res<CameraRig>,
     space: Res<SpaceState>,
-    camera: Single<(&mut Transform, &mut Projection), With<MainCamera>>,
+    camera: Single<(&mut Transform, &mut GlobalTransform, &mut Projection), With<MainCamera>>,
     ui: Res<UiState>,
 ) {
     state.view.origin = rig.target;
@@ -1020,8 +1025,11 @@ fn update_camera(
     let padding = (rig.ortho_scale * viewport_span.max(64.0)).max(10.0);
     let distance = rig.distance.max(nearest + padding);
     let eye = direction * distance;
-    let (mut transform, mut projection) = camera.into_inner();
+    let (mut transform, mut global_transform, mut projection) = camera.into_inner();
     *transform = Transform::from_translation(eye).looking_at(Vec3::ZERO, Vec3::Y);
+    // The camera has no parent, so its global transform is known immediately.
+    // This keeps Update systems and the egui overlay in sync with the current view.
+    *global_transform = GlobalTransform::from(*transform);
     if let Projection::Orthographic(orthographic) = &mut *projection {
         orthographic.scale = rig.ortho_scale;
         orthographic.far = (distance - farthest + padding).max(orthographic.near + 1.0);
