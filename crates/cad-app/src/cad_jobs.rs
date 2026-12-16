@@ -561,7 +561,11 @@ pub fn ensure(state: &mut ViewerState, action: Follow) -> bool {
     false
 }
 
-pub fn poll(mut state: ResMut<ViewerState>) {
+pub fn poll(
+    mut state: ResMut<ViewerState>,
+    // Native confirmation dialogs must be created on the main thread.
+    _main_thread: bevy::ecs::system::NonSendMarker,
+) {
     let state = &mut *state;
     state.derived.observe_profile(&state.gcode_profile);
     if state

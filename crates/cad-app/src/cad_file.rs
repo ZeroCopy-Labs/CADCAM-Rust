@@ -289,13 +289,14 @@ pub(super) fn confirm_replace(state: &mut ViewerState) -> bool {
         if !super::cad_project::modified(state) {
             return true;
         }
-        return match rfd::MessageDialog::new().set_title("保存当前 CAD/CAM 项目？")
-            .set_description("图纸、加工安排或工艺配置有未保存修改。是：保存项目后继续；否：放弃；取消：保留当前工作。DXF 保存不包含加工安排。")
-            .set_buttons(rfd::MessageButtons::YesNoCancel).show() {
-                rfd::MessageDialogResult::Yes => super::cad_project::save(state, false),
-                rfd::MessageDialogResult::No => true,
-                _ => false,
-            };
+        return match confirm_dialog(
+            "保存当前 CAD/CAM 项目？",
+            "图纸、加工安排或工艺配置有未保存修改。是：保存项目后继续；否：放弃；取消：保留当前工作。DXF 保存不包含加工安排。",
+        ) {
+            rfd::MessageDialogResult::Yes => super::cad_project::save(state, false),
+            rfd::MessageDialogResult::No => true,
+            _ => false,
+        };
     }
     if !state
         .drawing
@@ -304,12 +305,50 @@ pub(super) fn confirm_replace(state: &mut ViewerState) -> bool {
     {
         return true;
     }
-    match rfd::MessageDialog::new().set_title("保存当前 CAD 修改？")
-        .set_description("是：保存后继续；否：放弃修改；取消：留在当前图纸。保存失败或取消另存为都不会关闭当前图纸。")
-        .set_buttons(rfd::MessageButtons::YesNoCancel).show() {
+    match confirm_dialog(
+        "保存当前 CAD 修改？",
+        "是：保存后继续；否：放弃修改；取消：留在当前图纸。保存失败或取消另存为都不会关闭当前图纸。",
+    ) {
         rfd::MessageDialogResult::Yes => save_drawing(state, false),
         rfd::MessageDialogResult::No => true,
         _ => false,
+    }
+}
+
+fn confirm_dialog(title: &str, description: &str) -> rfd::MessageDialogResult {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, IDNO, IDYES, MB_ICONINFORMATION, MB_SETFOREGROUND, MB_TOPMOST,
+            MB_YESNOCANCEL,
+        };
+        let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let description: Vec<u16> =
+            description.encode_utf16().chain(std::iter::once(0)).collect();
+        let flags = MB_YESNOCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST;
+        // Callers are pinned to the main thread by NonSendMarker. MB_TOPMOST keeps
+        // the confirmation above the viewer window.
+        let result = unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                description.as_ptr(),
+                title.as_ptr(),
+                flags,
+            )
+        };
+        match result {
+            IDYES => rfd::MessageDialogResult::Yes,
+            IDNO => rfd::MessageDialogResult::No,
+            _ => rfd::MessageDialogResult::Cancel,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        rfd::MessageDialog::new()
+            .set_title(title)
+            .set_description(description)
+            .set_buttons(rfd::MessageButtons::YesNoCancel)
+            .show()
     }
 }
 
@@ -369,6 +408,8 @@ pub(super) fn close_requested(
     mut events: MessageReader<WindowCloseRequested>,
     mut state: ResMut<ViewerState>,
     mut exit: MessageWriter<AppExit>,
+    // Native confirmation dialogs must be created on the main thread.
+    _main_thread: bevy::ecs::system::NonSendMarker,
 ) {
     let requested = events.read().count() > 0 || state.file_ui.exit_requested;
     state.file_ui.exit_requested = false;
@@ -457,6 +498,41 @@ pub(super) fn maintain_recovery(time: Res<Time>, mut state: ResMut<ViewerState>)
     }
 }
 
+/// Independent of the periodic DXF snapshot and the user's current save target.
+pub(super) fn emergency_backup(state: &ViewerState) -> String {
+    let Some(drawing) = state.drawing.as_ref() else {
+        return "当前没有打开的图纸。".into();
+    };
+    if !drawing.is_modified() && !crate::cad_project::modified(state) {
+        return "当前没有未保存的修改。".into();
+    }
+    let directory = recovery_directory();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let base = directory.join(format!("emergency-{}-{stamp}", std::process::id()));
+    let project = base.with_extension("cadcam.bak");
+    let result = std::fs::create_dir_all(&directory)
+        .map_err(|e| e.to_string())
+        .and_then(|_| crate::cad_project::snapshot_bytes(state))
+        .and_then(|bytes| cad_core::write_file(&project, &bytes, false).map_err(|e| e.to_string()));
+    let mut message = match &result {
+        Ok(()) => format!("已保留项目副本，重新打开后请核对加工安排并另存。\n{}", project.display()),
+        Err(error) => format!("项目备份失败：{error}"),
+    };
+    // Pending CAM rebuilds can leave references the project importer cannot resolve.
+    if result.is_err() || !state.derived.sources_current() {
+        let path = base.with_extension("dxf.bak");
+        match drawing.write_recovery(&path) {
+            Ok(()) => message.push_str(&format!("\n已保留独立 DXF 图纸，不含加工安排。\n{}", path.display())),
+            Err(error) => message.push_str(&format!("\n图纸备份失败：{error}。请检查已有恢复快照。")),
+        }
+    }
+    crate::startup_log::record(&message);
+    message
+}
+
 pub(super) fn recover_drawing(state: &mut ViewerState) {
     if !super::licensing::require(state) {
         return;
@@ -467,8 +543,8 @@ pub(super) fn recover_drawing(state: &mut ViewerState) {
         return;
     }
     if let Some(path) = rfd::FileDialog::new()
-        .set_title("恢复图纸快照（不含 CAM 安排和撤销历史）")
-        .add_filter("恢复 DXF / 备份", &["dxf", "bak"])
+        .set_title("恢复图纸或项目快照（仅项目备份包含 CAM 安排）")
+        .add_filter("恢复 DXF / 项目备份", &["dxf", "bak"])
         .set_directory(&directory)
         .pick_file()
     {

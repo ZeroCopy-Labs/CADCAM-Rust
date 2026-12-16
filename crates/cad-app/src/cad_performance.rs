@@ -26,7 +26,7 @@ impl Performance {
         use bevy::{
             ecs::schedule::common_conditions::run_once,
             prelude::*,
-            render::{Render, RenderApp, RenderSystems},
+            render::{view::ViewTarget, Render, RenderApp, RenderSystems},
         };
         app.add_systems(
             Last,
@@ -43,13 +43,16 @@ impl Performance {
         let first_render = self.first_render.clone();
         render_app.add_systems(
             Render,
-            (move || {
+            (move |targets: Query<&ViewTarget>| {
+                // A minimized window can run an empty render pass before its first real frame.
+                if first_render.get().is_some() || !targets.iter().any(|t| t.out_texture().is_some()) {
+                    return;
+                }
                 let _ = first_render.set(started.elapsed());
                 crate::startup_log::record("render: first frame submitted");
                 crate::graphics_backend::first_frame_submitted();
             })
-            .after(RenderSystems::Render)
-            .run_if(run_once),
+            .after(RenderSystems::Render),
         );
     }
     pub fn record(&mut self, name: &str, start: Instant) {

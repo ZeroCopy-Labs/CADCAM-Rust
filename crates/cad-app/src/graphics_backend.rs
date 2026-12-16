@@ -89,10 +89,7 @@ fn clear_pending(reason: &str) {
     }
 }
 
-/// Prepare renderer settings and record that a graphics initialization attempt
-/// has started. The marker stays on disk until the first frame is submitted, so
-/// a crash or kill during initialization switches the next launch to DX12.
-pub fn prepare() -> WgpuSettings {
+pub fn renderer_settings() -> WgpuSettings {
     let mut settings = WgpuSettings::default();
     // The viewer only submits gizmos and egui. Disabling storage buffers and
     // storage textures keeps Bevy from compiling unused compute pipelines for
@@ -104,7 +101,12 @@ pub fn prepare() -> WgpuSettings {
         max_storage_textures_per_shader_stage: 0,
         ..WgpuLimits::unlimited()
     });
+    settings
+}
 
+/// Only a new process should create the startup marker, never an in-session recovery.
+pub fn prepare() -> WgpuSettings {
+    let mut settings = renderer_settings();
     let env_backend = env::var("WGPU_BACKEND")
         .ok()
         .filter(|value| !value.trim().is_empty());

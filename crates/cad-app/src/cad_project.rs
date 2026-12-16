@@ -74,9 +74,9 @@ pub fn save(state: &mut ViewerState, save_as: bool) -> bool {
         crate::cad_jobs::ensure(state, crate::cad_jobs::Follow::SaveProject(save_as));
         return false;
     }
-    let Some(drawing) = state.drawing.as_ref() else {
+    if state.drawing.is_none() {
         return false;
-    };
+    }
     let path = if save_as || state.project.path.is_none() {
         let name = Path::new(&state.file_name).with_extension("cadcam");
         let Some(path) = rfd::FileDialog::new()
@@ -99,25 +99,7 @@ pub fn save(state: &mut ViewerState, save_as: bool) -> bool {
         {
             return Err("项目文件必须使用 .cadcam 扩展名".to_string());
         }
-        if !state.gcode_profile.machining_z_offset.is_finite()
-            || state.gcode_profile.machining_z_offset < 0.0
-            || state.analysis.z_overrides.values().any(|h| !h.is_finite() || *h < 0.0)
-        {
-            return Err("Z 修正必须为有限非负值".into());
-        }
-        let project = Project {
-            format: "CADCAM-Rust".into(),
-            version: 1,
-            drawing: drawing.project_snapshot()?,
-            machining: state.analysis.setup(),
-            profile: state.gcode_profile.clone(),
-            excluded: state.excluded.clone(),
-        };
-        let bytes = serde_json::to_vec_pretty(&project).map_err(|e| e.to_string())?;
-        drop(project);
-        // Reject a snapshot that cannot restore its formal values/identities before replacing a file.
-        let verified: Project = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        cad_core::EditableDrawing::from_project(verified.drawing)?;
+        let bytes = snapshot_bytes(state)?;
         cad_core::write_file(&path, &bytes, true).map_err(|e| e.to_string())
     })();
     match result {
@@ -142,6 +124,30 @@ pub fn save(state: &mut ViewerState, save_as: bool) -> bool {
             false
         }
     }
+}
+
+pub(super) fn snapshot_bytes(state: &ViewerState) -> Result<Vec<u8>, String> {
+    let drawing = state.drawing.as_ref().ok_or("没有图纸")?;
+    if !state.gcode_profile.machining_z_offset.is_finite()
+        || state.gcode_profile.machining_z_offset < 0.0
+        || state.analysis.z_overrides.values().any(|h| !h.is_finite() || *h < 0.0)
+    {
+        return Err("Z 修正必须为有限非负值".into());
+    }
+    let project = Project {
+        format: "CADCAM-Rust".into(),
+        version: 1,
+        drawing: drawing.project_snapshot()?,
+        machining: state.analysis.setup(),
+        profile: state.gcode_profile.clone(),
+        excluded: state.excluded.clone(),
+    };
+    let bytes = serde_json::to_vec_pretty(&project).map_err(|e| e.to_string())?;
+    drop(project);
+    // Reject a snapshot that cannot restore its formal values/identities before replacing a file.
+    let verified: Project = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    cad_core::EditableDrawing::from_project(verified.drawing)?;
+    Ok(bytes)
 }
 
 pub struct ProjectCandidate {

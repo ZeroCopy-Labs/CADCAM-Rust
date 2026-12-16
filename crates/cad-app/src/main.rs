@@ -78,6 +78,7 @@ mod license_machine;
 mod license_ui;
 mod licensing;
 mod startup_log;
+mod window_render;
 
 const BACKGROUND: Color = Color::srgb(0.035, 0.045, 0.060);
 const RECENT_LIMIT: usize = 10;
@@ -353,7 +354,9 @@ fn load_viewer_state() -> ViewerState {
             entry
                 .path()
                 .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("dxf"))
+                .is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("dxf") || extension.eq_ignore_ascii_case("bak")
+                })
         })
     }) {
         push_message(
@@ -429,7 +432,8 @@ fn main() -> AppExit {
                     ..default()
                 }),
         )
-        .add_plugins(EguiPlugin::default());
+        .add_plugins(EguiPlugin::default())
+        .add_plugins(window_render::WindowRenderPlugin);
 
     let plugin_time = plugins.elapsed();
     startup_log::record("main: graphics plugins ready, joining worker");
@@ -462,16 +466,17 @@ fn main() -> AppExit {
             (
                 cad_file::dropped_file,
                 cad_jobs::poll,
-                orbit_camera,
-                fit_camera,
-                update_camera,
-                // The egui overlay passes run during PostUpdate, before Bevy's
-                // normal camera/transform propagation. Refresh the main camera's
-                // projection here so arrows and labels never lag one frame behind
-                // the 3D view while orbiting or zooming.
-                bevy::render::camera::camera_system,
-                selection_input,
-                draw_scene,
+                (
+                    orbit_camera,
+                    fit_camera,
+                    update_camera,
+                    // Refresh the projection before the egui overlay draws arrows and labels.
+                    bevy::render::camera::camera_system,
+                    selection_input,
+                    draw_scene,
+                )
+                    .chain()
+                    .run_if(window_render::visible),
                 cad_file::maintain_recovery,
                 cad_file::close_requested,
             )
@@ -480,11 +485,12 @@ fn main() -> AppExit {
         .add_systems(
             PostUpdate,
             (update_canvas_viewport, cam_toolhead::update)
+                .run_if(window_render::visible)
                 .after(bevy_egui::EguiPostUpdateSet::EndPass)
                 .before(bevy::camera::CameraUpdateSystems)
                 .before(bevy::transform::TransformSystems::Propagate),
         )
-        .add_systems(EguiPrimaryContextPass, drawing_ui);
+        .add_systems(EguiPrimaryContextPass, drawing_ui.run_if(window_render::visible));
     app.add_systems(PreStartup, graphics_backend::initialized);
     startup_log::record("main: starting event loop");
     let exit = app.run();
@@ -2397,6 +2403,8 @@ fn drawing_ui(
     mut main_window: Single<&mut Window, With<PrimaryWindow>>,
     mut ui_state: ResMut<UiState>,
     mut system_clipboard: ResMut<bevy_egui::EguiClipboard>,
+    // Native confirmation/file dialogs must be created on the main thread.
+    _main_thread: bevy::ecs::system::NonSendMarker,
 ) -> Result {
     let (view_camera, view_transform) = view_camera.into_inner();
     let context = contexts.ctx_mut()?;
