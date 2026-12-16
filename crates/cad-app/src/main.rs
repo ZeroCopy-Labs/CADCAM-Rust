@@ -460,6 +460,7 @@ fn main() -> AppExit {
         .add_systems(
             Update,
             (
+                cad_file::dropped_file,
                 cad_jobs::poll,
                 orbit_camera,
                 fit_camera,
@@ -5948,10 +5949,9 @@ fn confirm_import_coverage(state: &mut ViewerState) -> bool {
         .is_some_and(|d| d.document().import_report.has_omissions())
         && !state.file_ui.coverage_acknowledged
     {
-        state.file_ui.report_open = true;
         push_message(
             state,
-            "导出暂停：请在导入报告中核对遗漏对象并明确确认加工范围",
+            "导出暂停：请在“文件 → 导入报告”中核对遗漏对象并勾选确认加工范围",
         );
         return false;
     }

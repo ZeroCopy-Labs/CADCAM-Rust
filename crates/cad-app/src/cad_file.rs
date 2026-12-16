@@ -3,7 +3,11 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use bevy::{app::AppExit, prelude::*, window::WindowCloseRequested};
+use bevy::{
+    app::AppExit,
+    prelude::*,
+    window::{FileDragAndDrop, WindowCloseRequested},
+};
 use bevy_egui::egui;
 use cad_core::{EditableDrawing, ImportReport};
 
@@ -26,6 +30,54 @@ pub(super) fn open_drawing(state: &mut ViewerState, raw_path: &str) {
     if !path.as_os_str().is_empty() {
         super::cad_jobs::open(state, path);
     }
+}
+
+pub(super) fn dropped_file(
+    mut events: MessageReader<FileDragAndDrop>,
+    mut state: ResMut<ViewerState>,
+) {
+    let dropped: Vec<PathBuf> = events
+        .read()
+        .filter_map(|event| match event {
+            FileDragAndDrop::DroppedFile { path_buf, .. } => Some(path_buf.clone()),
+            _ => None,
+        })
+        .collect();
+    if dropped.is_empty() {
+        return;
+    }
+
+    let mut selected = None;
+    let mut supported = 0usize;
+    let mut unsupported = false;
+    for path in dropped {
+        let is_drawing = path.is_file()
+            && path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("dxf") || extension.eq_ignore_ascii_case("dwg")
+                });
+        if is_drawing {
+            supported += 1;
+            if selected.is_none() {
+                selected = Some(path);
+            }
+        } else {
+            unsupported = true;
+        }
+    }
+
+    let Some(path) = selected else {
+        push_message(&mut state, "仅支持拖拽打开 DXF / DWG 图纸");
+        return;
+    };
+    if supported > 1 {
+        push_message(&mut state, "一次只能打开一个图纸，已选择拖入的第一个文件");
+    } else if unsupported {
+        push_message(&mut state, "已忽略非 DXF / DWG 文件");
+    }
+    open_drawing(&mut state, &path.to_string_lossy());
 }
 
 pub(super) fn install_prepared(state: &mut ViewerState, prepared: super::cad_jobs::Prepared) {
@@ -95,11 +147,9 @@ fn install_data(
     state.file_ui.report = drawing
         .as_ref()
         .map(|drawing| drawing.document().import_report.clone());
-    state.file_ui.report_open = state
-        .file_ui
-        .report
-        .as_ref()
-        .is_some_and(|report| !report.warnings.is_empty() || report.has_omissions());
+    // Keep the report available from File > Import Report, but never open it
+    // automatically when a drawing is loaded.
+    state.file_ui.report_open = false;
     if let Some(document) = drawing.as_ref().map(EditableDrawing::document) {
         state.file_name = document.source.file_name.clone();
         state.file_ui.report_name = state.file_name.clone();
