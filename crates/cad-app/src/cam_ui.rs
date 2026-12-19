@@ -7,6 +7,7 @@ use crate::{
     CamAnalysisUiAction, SelectionState, ViewerState,
     cam::UnitId,
     cam_analysis::{OrderEdit, PlanUnit},
+    ui_theme,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -85,23 +86,26 @@ fn editing_available(state: &ViewerState) -> bool {
 
 fn panel(ui: &mut egui::Ui, title: &str, width: f32, body: impl FnOnce(&mut egui::Ui)) {
     let width = width.min(ui.max_rect().width());
+    let inner = (width - 12.0).max(0.0);
     let response = ui
         .allocate_ui_with_layout(
-            egui::vec2(width, 52.0),
+            egui::vec2(width, 84.0),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
-                ui.set_width(width);
-                ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
-                ui.add_space(2.0);
-                body(ui);
+                egui::Frame::new()
+                    .fill(ui_theme::SURFACE)
+                    .stroke(egui::Stroke::new(1.0, ui_theme::BORDER_SOFT))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_width(inner);
+                        ui.set_min_height(84.0);
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+                        body(ui);
+                    });
             },
         )
         .response;
-    ui.painter().vline(
-        response.rect.left(),
-        response.rect.y_range(),
-        ui.visuals().widgets.noninteractive.bg_stroke,
-    );
     response.on_hover_text(title);
 }
 
@@ -115,7 +119,9 @@ pub fn ribbon(
     let selected = ready && !selection.cam_selected.is_empty();
     let mut rotation_menu_open = false;
     let mut manual_menu_open = false;
-    ui.horizontal_wrapped(|ui| {
+    ui.with_layout(
+        egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true),
+        |ui| {
         panel(ui, "加工单元", 216.0, |ui| {
             unit_buttons(ui, state, selection, ready, &mut commands);
             ui.add_enabled_ui(ready,|ui| {
@@ -123,13 +129,13 @@ pub fn ribbon(
                 manual_menu_open=ui.ctx().any_popup_open();
             });
         });
-        panel(ui, "修正与历史", 216.0, |ui| {
+        panel(ui, "修正与历史", 236.0, |ui| {
             correction_buttons(ui, state, selection, selected, ready, &mut commands)
         });
-        panel(ui, "工艺", 244.0, |ui| {
+        panel(ui, "工艺", 252.0, |ui| {
             process_buttons(ui, state, ready, &mut commands, &mut rotation_menu_open)
         });
-        panel(ui, "显示", 216.0, |ui| {
+        panel(ui, "显示", 236.0, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if let Err(error) = state
                     .cam_workspace
@@ -160,10 +166,11 @@ pub fn ribbon(
                 }
             });
         });
-        panel(ui, "后处理", 244.0, |ui| {
+        panel(ui, "后处理", 260.0, |ui| {
             output_buttons(ui, ready, &mut commands)
         });
-    });
+        },
+    );
     state.cam_workspace.menu_open |= rotation_menu_open || manual_menu_open;
     commands
 }

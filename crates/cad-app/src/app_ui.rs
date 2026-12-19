@@ -255,12 +255,13 @@ fn about(ui: &mut egui::Ui, branding: &mut Branding, release_open: &mut bool) {
 }
 
 #[cfg(windows)]
-pub fn install_window_icon(
+pub fn configure_window(
     window: Single<Entity, With<bevy::window::PrimaryWindow>>,
     mut installed: Local<bool>,
     _main_thread: bevy::ecs::system::NonSendMarker,
 ) {
     use winit::platform::windows::IconExtWindows;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     if *installed {
         return;
     }
@@ -270,10 +271,71 @@ pub fn install_window_icon(
                 Ok(icon) => window.set_window_icon(Some(icon)),
                 Err(error) => warn!("无法加载内嵌窗口图标：{error}"),
             }
+            if let Ok(handle) = window.window_handle() {
+                if let RawWindowHandle::Win32(handle) = handle.as_raw() {
+                    use windows_sys::Win32::Graphics::Dwm::{
+                        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
+                        DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+                        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+                    };
+                    let hwnd = handle.hwnd.get() as *mut core::ffi::c_void;
+                    // COLORREF values mirror the egui palette for a readable dark frame.
+                    let caption_color = 0x0021_150E_u32;
+                    let text_color = 0x00FA_F2EB_u32;
+                    let border_color = 0x0056_3D2C_u32;
+                    let round = DWMWCP_ROUND;
+                    // Only force the custom frame on Windows 11+, where the caption and
+                    // text colors below are supported; older systems keep the native frame.
+                    // SAFETY: the primary window owns this HWND on the main thread.
+                    let caption_supported = unsafe {
+                        DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWA_CAPTION_COLOR as u32,
+                            &caption_color as *const _ as *const _,
+                            std::mem::size_of_val(&caption_color) as u32,
+                        )
+                    } >= 0;
+                    if caption_supported {
+                        let dark = 1_i32;
+                        unsafe {
+                            DwmSetWindowAttribute(
+                                hwnd,
+                                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                                &dark as *const _ as *const _,
+                                std::mem::size_of_val(&dark) as u32,
+                            );
+                            DwmSetWindowAttribute(
+                                hwnd,
+                                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                                &round as *const _ as *const _,
+                                std::mem::size_of_val(&round) as u32,
+                            );
+                            DwmSetWindowAttribute(
+                                hwnd,
+                                DWMWA_CAPTION_COLOR as u32,
+                                &caption_color as *const _ as *const _,
+                                std::mem::size_of_val(&caption_color) as u32,
+                            );
+                            DwmSetWindowAttribute(
+                                hwnd,
+                                DWMWA_TEXT_COLOR as u32,
+                                &text_color as *const _ as *const _,
+                                std::mem::size_of_val(&text_color) as u32,
+                            );
+                            DwmSetWindowAttribute(
+                                hwnd,
+                                DWMWA_BORDER_COLOR as u32,
+                                &border_color as *const _ as *const _,
+                                std::mem::size_of_val(&border_color) as u32,
+                            );
+                        }
+                    }
+                }
+            }
             *installed = true;
         }
     });
 }
 
 #[cfg(not(windows))]
-pub fn install_window_icon() {}
+pub fn configure_window() {}

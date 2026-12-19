@@ -5,6 +5,7 @@ use bevy_egui::egui;
 use cad_core::{model::Color, DrawingDocument, DrawingEdit, LayerEdit};
 
 use super::{cad_edit::EditAction, cad_tools::ToolOptions};
+use crate::ui_theme;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Pane {
@@ -613,14 +614,16 @@ pub fn ribbon(
 }
 
 fn group(ui: &mut egui::Ui, width: f32, contents: impl FnOnce(&mut egui::Ui)) {
-    ui.group(|ui| {
-        ui.vertical(|ui| {
-            ui.set_min_width(width);
-            ui.set_max_width(width);
-            ui.set_min_height(104.0);
-            contents(ui);
+    egui::Frame::group(ui.style())
+        .fill(ui_theme::SURFACE)
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_min_width(width);
+                ui.set_max_width(width);
+                ui.set_min_height(116.0);
+                contents(ui);
+            });
         });
-    });
 }
 
 fn available(command: &str, enabled: bool, selected: &BTreeSet<u32>) -> bool {
@@ -904,13 +907,13 @@ fn color_ui(
 
 /// Vector icons stay sharp at any display scale and do not depend on glyph fonts.
 pub(crate) fn button(ui: &mut egui::Ui, command: &str, label: &str) -> egui::Response {
-    let width = (label.chars().count() as f32 * 13.0 + 30.0).max(76.0);
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 23.0), egui::Sense::click());
+    let width = (label.chars().count() as f32 * 14.0 + 30.0).max(80.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::click());
     let visuals = ui.style().interact(&response);
     if response.hovered() || response.is_pointer_button_down_on() {
         ui.painter().rect(
             rect,
-            3.0,
+            6.0,
             visuals.weak_bg_fill,
             visuals.bg_stroke,
             egui::StrokeKind::Inside,
@@ -923,15 +926,18 @@ pub(crate) fn button(ui: &mut egui::Ui, command: &str, label: &str) -> egui::Res
     };
     icon(
         ui.painter(),
-        egui::Rect::from_min_size(rect.min + egui::vec2(3.0, 3.0), egui::vec2(17.0, 17.0)),
+        egui::Rect::from_min_size(
+            rect.min + egui::vec2(4.0, (rect.height() - 17.0) * 0.5),
+            egui::vec2(17.0, 17.0),
+        ),
         command,
         ink,
     );
     ui.painter().text(
-        rect.min + egui::vec2(25.0, 11.5),
+        egui::pos2(rect.left() + 26.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
-        egui::FontId::proportional(13.0),
+        egui::FontId::proportional(14.0),
         visuals.text_color(),
     );
     response.widget_info(|| {

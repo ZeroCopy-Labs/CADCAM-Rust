@@ -78,6 +78,7 @@ mod license_machine;
 mod license_ui;
 mod licensing;
 mod startup_log;
+mod ui_theme;
 mod window_render;
 
 const BACKGROUND: Color = Color::srgb(0.035, 0.045, 0.060);
@@ -380,6 +381,7 @@ fn main() -> AppExit {
         let mut context = bevy_egui::EguiContext::default();
         context.get_mut().set_theme(egui::Theme::Dark);
         install_cjk_font(context.get_mut());
+        ui_theme::apply(context.get_mut());
         state.performance.record_startup("界面与字体准备", fonts.elapsed());
         startup_log::record("worker: ready");
         (state, context)
@@ -460,7 +462,7 @@ fn main() -> AppExit {
         .init_gizmo_group::<MinorGridGizmos>()
         .init_gizmo_group::<ToolheadGizmos>()
         .add_systems(Startup, (cameras, configure_gizmos))
-        .add_systems(Update, app_ui::install_window_icon)
+        .add_systems(Update, app_ui::configure_window)
         .add_systems(
             Update,
             (
@@ -1119,7 +1121,7 @@ fn space_switch_ui(
     selection: &mut SelectionState,
     cam: &cam::CamModel,
 ) {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(112.0, 24.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(124.0, 28.0), egui::Sense::click());
     let t = ui.ctx().animate_bool_with_time(
         egui::Id::new("space_switch"),
         space.mode == SpaceMode::Cam,
@@ -1127,7 +1129,20 @@ fn space_switch_ui(
     );
     let painter = ui.painter();
 
-    painter.rect_filled(rect, 12.0, egui::Color32::from_rgb(24, 31, 41));
+    painter.rect_filled(rect, 14.0, ui_theme::FIELD);
+    painter.rect_stroke(
+        rect,
+        14.0,
+        egui::Stroke::new(
+            1.0,
+            if response.hovered() {
+                ui_theme::ACCENT_HOVER
+            } else {
+                ui_theme::BORDER
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
     let inner = rect.shrink(3.0);
     let knob_width = (inner.width() - 4.0) * 0.5;
     let left_x = inner.left() + 2.0;
@@ -1137,11 +1152,19 @@ fn space_switch_ui(
         egui::pos2(knob_x, inner.top()),
         egui::vec2(knob_width, inner.height()),
     );
-    painter.rect_filled(knob, 9.0, egui::Color32::from_rgb(44, 116, 196));
+    painter.rect_filled(
+        knob,
+        11.0,
+        if response.hovered() {
+            ui_theme::ACCENT_HOVER
+        } else {
+            ui_theme::ACCENT
+        },
+    );
 
-    let active = egui::Color32::from_rgb(245, 248, 252);
-    let inactive = egui::Color32::from_rgb(135, 145, 160);
-    let font = egui::FontId::proportional(13.0);
+    let active = egui::Color32::WHITE;
+    let inactive = ui_theme::MUTED;
+    let font = egui::FontId::proportional(14.0);
     painter.text(
         egui::pos2(rect.left() + rect.width() * 0.25, rect.center().y),
         egui::Align2::CENTER_CENTER,
@@ -4289,8 +4312,11 @@ fn draw_cad_grips(
         } else {
             grip.label.clone()
         };
-        let galley =
-            painter.layout_no_wrap(text, egui::FontId::proportional(13.0), egui::Color32::WHITE);
+        let galley = painter.layout_no_wrap(
+            text,
+            egui::FontId::proportional(14.0),
+            ui_theme::TEXT,
+        );
         let size = galley.size() + egui::vec2(12.0, 8.0);
         let anchor = egui::pos2(
             (grip.screen.x + 14.0)
@@ -4300,12 +4326,15 @@ fn draw_cad_grips(
                 .min(canvas.bottom() - size.y)
                 .max(canvas.top()),
         );
-        painter.rect_filled(
-            egui::Rect::from_min_size(anchor, size),
-            3.0,
-            egui::Color32::from_rgb(24, 32, 46),
+        let tooltip = egui::Rect::from_min_size(anchor, size);
+        painter.rect_filled(tooltip, 6.0, ui_theme::SURFACE);
+        painter.rect_stroke(
+            tooltip,
+            6.0,
+            egui::Stroke::new(1.0, ui_theme::BORDER_SOFT),
+            egui::StrokeKind::Inside,
         );
-        painter.galley(anchor + egui::vec2(6.0, 4.0), galley, egui::Color32::WHITE);
+        painter.galley(anchor + egui::vec2(6.0, 4.0), galley, ui_theme::TEXT);
         Some(grip.point)
     } else {
         None
@@ -4324,10 +4353,12 @@ fn view_cube_ui(context: &egui::Context, rig: &mut CameraRig, canvas: egui::Rect
             let (rect, response) =
                 ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::click());
             let painter = ui.painter().clone();
-            painter.rect_filled(
+            painter.rect_filled(rect, 6.0, ui_theme::SURFACE);
+            painter.rect_stroke(
                 rect,
                 6.0,
-                egui::Color32::from_rgba_unmultiplied(12, 17, 24, 235),
+                egui::Stroke::new(1.0, ui_theme::BORDER_SOFT),
+                egui::StrokeKind::Inside,
             );
 
             let dir = rig.direction();
@@ -4362,21 +4393,21 @@ fn view_cube_ui(context: &egui::Context, rig: &mut CameraRig, canvas: egui::Rect
 
             for (index, (polygon, normal, label, _)) in visible.iter().enumerate() {
                 let base = if normal.x.abs() > 0.5 {
-                    egui::Color32::from_rgb(52, 62, 78)
+                    egui::Color32::from_rgb(34, 50, 73)
                 } else if normal.y.abs() > 0.5 {
-                    egui::Color32::from_rgb(58, 70, 76)
+                    egui::Color32::from_rgb(38, 56, 82)
                 } else {
-                    egui::Color32::from_rgb(48, 58, 74)
+                    egui::Color32::from_rgb(31, 46, 68)
                 };
                 let fill = if Some(index) == hovered {
-                    egui::Color32::from_rgb(76, 105, 140)
+                    egui::Color32::from_rgb(50, 98, 158)
                 } else {
                     base
                 };
                 painter.add(egui::Shape::convex_polygon(
                     polygon.clone(),
                     fill,
-                    egui::Stroke::new(1.0, egui::Color32::from_rgb(100, 120, 145)),
+                    egui::Stroke::new(1.0, egui::Color32::from_rgb(78, 104, 137)),
                 ));
                 let center = polygon
                     .iter()
@@ -4386,8 +4417,8 @@ fn view_cube_ui(context: &egui::Context, rig: &mut CameraRig, canvas: egui::Rect
                     center,
                     egui::Align2::CENTER_CENTER,
                     *label,
-                    egui::FontId::proportional(10.0),
-                    egui::Color32::from_rgb(225, 232, 240),
+                    egui::FontId::proportional(12.0),
+                    ui_theme::TEXT,
                 );
             }
 
